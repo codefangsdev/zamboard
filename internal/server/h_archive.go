@@ -113,6 +113,7 @@ func (s *Server) deleteProjectForever(id string) error {
 	}
 	s.boards.DeleteArchives(pr.ID, wids)
 	s.uptime.RemoveProject(pr.ID)
+	s.dbRemoveProject(pr.ID)
 	for _, pt := range pr.Parts {
 		s.review.Forget(reviewKey(pr, pt.ID))
 	}
@@ -121,6 +122,9 @@ func (s *Server) deleteProjectForever(id string) error {
 	})
 	if s.orch != nil {
 		s.orch.ForgetProject(pr.ID, cards)
+	}
+	if s.chats != nil {
+		s.chats.idx.DeleteProject(pr.ID)
 	}
 	if s.studio != nil && s.studio.docs != nil {
 		if err := s.studio.docs.RemoveProject(pr.ID); err != nil {

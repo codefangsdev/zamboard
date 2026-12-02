@@ -24,6 +24,16 @@ export function durationShort(sec: number): string {
 }
 
 /** "Resets 4:09am (America/Cordoba)" → "resets 4:09am": for the pill, where the zone is noise. */
+/** How long until a window resets, as short as it goes: "45m", "2h", "3d"; "" when unknown or past. */
+export function untilShort(resetsAt: string | null | undefined, now = Date.now()): string {
+  const at = resetsAt ? Date.parse(resetsAt) : NaN;
+  if (!Number.isFinite(at) || at <= now) return '';
+  const min = Math.ceil((at - now) / 60_000);
+  if (min < 60) return `${min}m`;
+  const h = Math.floor(min / 60);
+  return h < 48 ? `${h}h` : `${Math.floor(h / 24)}d`;
+}
+
 export function resetsShort(text: string): string {
   const t = text.replace(/\s*\([^)]*\)\s*$/, '').trim();
   return t ? t[0].toLowerCase() + t.slice(1) : '';
@@ -37,4 +47,18 @@ export function niceMax(v: number): number {
   const p = 10 ** Math.floor(Math.log10(v));
   for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
   return 10 * p;
+}
+
+/**
+ * The window the pill shows: the current session (Claude's "Current session", Codex's "5h
+ * limit"), not the busiest of them all, which mixed in the week's and other windows.
+ */
+export function sessionWindow<W extends { id: string; label: string }>(windows: readonly W[] | null | undefined): W | undefined {
+  const l = windows ?? [];
+  return (
+    l.find((w) => w.id === 'session' || w.id === '5h') ??
+    l.find((w) => /\bsession\b|\b5\s*h(ours?)?\b/i.test(w.label)) ??
+    l.find((w) => !/week/i.test(w.label)) ??
+    l[0]
+  );
 }

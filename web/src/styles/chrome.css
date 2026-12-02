@@ -42,9 +42,23 @@
   color: var(--text-3);
 }
 .app-tabs {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   display: flex;
+}
+/* Board | Code beside the workspaces (the Code view's bar has the same) */
+.board-views {
+  flex: 0 0 auto;
+  margin-right: auto;
+  padding: 2px;
+}
+.board-views .segmented-item {
+  min-height: 24px;
+}
+@media (max-width: 899px) {
+  .board-views-label {
+    display: none;
+  }
 }
 .ws-tabs-wrap {
   display: flex;
@@ -438,11 +452,9 @@
 .home-group-title .menu {
   margin-right: calc(-1 * var(--s-1));
 }
-/* a sub-group hangs from its parent's line */
+/* A sub-group sits on the same grid as its parent: its heading says where it is (Acme / Web) */
 .home-group .home-group {
-  margin: var(--s-5) 0 0 var(--s-2);
-  padding-left: var(--s-4);
-  border-left: var(--hairline) solid var(--glass-border);
+  margin: var(--s-8) 0 0;
 }
 .home-group-toggle {
   display: inline-flex;
@@ -472,6 +484,109 @@
 .home-group-note {
   font-size: var(--fs-sm);
   color: var(--text-3);
+}
+
+/* The Group arrangement's headings (mockups/nested-groups, option A): a folder, the group's
+   place, a rule to its counts */
+.home-group.is-tree:not(.is-sub) {
+  margin-bottom: var(--s-10);
+}
+.home-group.is-tree > .home-group-title {
+  gap: var(--s-2);
+  margin-bottom: var(--s-4);
+}
+.home-group.is-tree:not(.is-sub) > .home-group-title {
+  font-size: var(--fs-lg);
+}
+.home-group.is-tree .home-group-toggle {
+  gap: var(--s-3);
+}
+.home-group-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  color: var(--text-2);
+  background: var(--glass-2);
+  border: var(--hairline) solid var(--glass-border);
+  box-shadow: var(--glass-highlight);
+}
+.home-group-toggle .home-group-icon svg,
+.home-group-icon svg {
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+/* All projects has no toggle and no menu: its folder and counts line up with the others' */
+.home-group.is-loose > .home-group-title > .home-group-icon {
+  margin-left: calc(var(--size-icon) + var(--s-3));
+}
+.home-group.is-loose > .home-group-title > .home-group-name {
+  margin-left: calc(var(--s-3) - var(--s-2));
+}
+.home-group-menu-room {
+  flex: none;
+  width: var(--h-icon-btn-sm);
+  margin-right: calc(-1 * var(--s-1));
+}
+.home-group-where {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.home-group-name {
+  flex: none;
+  max-width: 100%;
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+}
+.home-group-path {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  color: var(--text-3);
+  font-weight: var(--fw-regular);
+}
+.home-group-path .truncate {
+  min-width: 2ch;
+}
+.home-group-sep {
+  flex: none;
+  margin: 0 7px;
+  opacity: 0.55;
+}
+.home-group-rule {
+  flex: 1;
+  min-width: var(--s-6);
+  height: var(--hairline);
+  margin: 0 var(--s-2);
+  background: var(--glass-border);
+}
+.home-group-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+  color: var(--text-2);
+  background: var(--glass-2);
+  border: var(--hairline) solid var(--glass-border);
+}
+@media (max-width: 719px) {
+  .home-group-rule {
+    flex-basis: 0;
+    min-width: 0;
+    margin: 0;
+    background: none;
+  }
+  .home-group-pill.is-subs {
+    display: none;
+  }
 }
 
 .home-tags {
@@ -565,6 +680,18 @@
 .project-switch-menu {
   width: min(var(--w-project-menu), calc(100vw - 2 * var(--s-2)));
 }
+.menu-item.has-after .menu-label {
+  flex: 0 1 auto;
+}
+.menu-after {
+  flex: none;
+  display: inline-flex;
+  margin-left: var(--s-2);
+  margin-right: auto;
+}
+.menu-heading .project-badge {
+  vertical-align: middle;
+}
 .project-switch-menu .menu-item {
   padding-left: calc(var(--s-3) + var(--menu-indent, 0) * var(--s-4));
 }
@@ -594,13 +721,16 @@
 }
 .project-card.card {
   gap: var(--s-3);
+  container: pcard / inline-size;
   transition:
     border-color var(--t-fast) var(--ease),
+    box-shadow var(--t-fast) var(--ease),
     transform var(--t-fast) var(--ease);
 }
 .project-card.card:hover {
   border-color: var(--glass-border-strong);
-  transform: translateY(-1px);
+  box-shadow: var(--e-3), var(--glass-highlight);
+  transform: translateY(-2px);
 }
 .project-card:has(.card-link:focus-visible) {
   outline: 2px solid var(--focus-ring-color);
@@ -646,6 +776,14 @@
 }
 .project-id {
   flex: 1 1 auto;
+}
+/* on a card the icon and the menu line up with the name, not with the middle of the block */
+.project-card.card .project-head,
+.project-card.card .project-id {
+  align-items: flex-start;
+}
+.project-card.card .project-head .card-menu {
+  margin-top: calc(-1 * var(--nudge));
 }
 .project-mono {
   flex: 0 0 auto;
@@ -694,6 +832,169 @@
 .project-title h3 {
   font-size: var(--fs-lg);
   font-weight: var(--fw-semibold);
+}
+/* the name, and in a list row the badge after it */
+.project-name-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+}
+.project-name-line > h3,
+.project-name-line > input {
+  min-width: 0;
+}
+.project-name-line .row-badge {
+  flex: none;
+}
+/* Rename: the tagline under the name field, the line set under the name on the cover */
+.project-tagline-input {
+  margin-top: var(--s-1);
+  font-size: var(--fs-xs);
+}
+
+/* A badge (home/badges.tsx): tinted glass in the badge's colour, the same on every theme, since it
+   sits over a cover as often as on the page. */
+.project-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  height: 18px;
+  padding: 0 7px 0 6px;
+  border-radius: var(--r-pill);
+  color: #fff;
+  font-family: var(--font-ui);
+  font-size: 9.5px;
+  font-weight: var(--fw-bold);
+  line-height: 1;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--badge) 62%, rgba(12, 12, 14, 0.3));
+  border: var(--hairline) solid color-mix(in srgb, var(--badge) 45%, rgba(255, 255, 255, 0.28));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.project-badge svg {
+  flex: none;
+  width: 10.5px;
+  height: 10.5px;
+}
+.project-badge-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-badge.is-cover {
+  height: 24px;
+  padding: 0 10px 0 9px;
+  font-size: 10.5px;
+  background: color-mix(in srgb, var(--badge) 52%, rgba(12, 12, 14, 0.35));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 4px 14px rgba(0, 0, 0, 0.28);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+}
+.project-badge.is-cover svg {
+  width: 12px;
+  height: 12px;
+}
+/* in the cover's top right corner, as far from the edges as the name's glass plate */
+.cover-badge {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
+  max-width: calc(100% - 32px);
+}
+.project-cover.has-title .cover-badge {
+  top: var(--cover-m);
+  right: var(--cover-m);
+}
+
+/* the badge dialog */
+.badge-picks,
+.badge-swatches,
+.badge-icons,
+.badge-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.badge-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  min-height: 28px;
+  padding: var(--s-1);
+  border: var(--hairline) solid transparent;
+  border-radius: var(--r-pill);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.badge-pick.is-none,
+.badge-pick.is-new {
+  padding-inline: var(--s-3);
+  border-color: var(--glass-border);
+}
+.badge-pick.is-new svg {
+  width: var(--fs-sm);
+  height: var(--fs-sm);
+}
+.badge-pick[aria-checked='true'] {
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 1px var(--c-primary);
+  color: var(--text);
+}
+.badge-swatch {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--badge);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+  cursor: pointer;
+}
+.badge-swatch[aria-checked='true'] {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+.badge-icons {
+  gap: var(--s-1);
+}
+.badge-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: var(--hairline) solid var(--glass-border);
+  border-radius: var(--r-md);
+  background: var(--surface-input);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.badge-icon svg {
+  width: 15px;
+  height: 15px;
+}
+.badge-icon[aria-checked='true'] {
+  border-color: var(--c-primary);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--c-primary);
+}
+.badge-preview {
+  gap: var(--s-4);
+  padding: var(--s-4);
+  border-radius: var(--r-md);
+  /* dark like a cover, so the glass badge shows as it will */
+  background: linear-gradient(135deg, #2a2f3a, #14161b);
+}
+.badge-delete {
+  margin-right: auto;
 }
 .project-marks {
   display: flex;
@@ -881,6 +1182,12 @@
   margin: 0 0 var(--s-4);
   padding: 0;
   list-style: none;
+}
+/* the consoles that close before their part is removed */
+.part-consoles {
+  margin: var(--s-2) 0 var(--s-3);
+  padding-left: var(--s-5);
+  font-weight: var(--fw-medium);
 }
 .part-row {
   display: flex;
@@ -1108,16 +1415,80 @@
 .project-note {
   color: var(--text-3);
 }
+/* a card's folder, after a folder icon */
+.project-pathline {
+  display: flex;
+  align-items: center;
+  gap: var(--s-1);
+  min-width: 0;
+  color: var(--text-3);
+}
+.project-pathline > svg {
+  flex: none;
+  width: var(--fs-xs);
+  height: var(--fs-xs);
+}
+/* a card's one line under its name: where it is, its tags, its repositories or branch */
+.project-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-4);
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.project-meta .project-marks {
+  margin-top: 0;
+  flex: 0 1 auto;
+}
+.project-meta .project-place {
+  color: var(--text-2);
+}
+.project-meta .project-place svg {
+  color: var(--text-3);
+}
+.project-meta .project-git {
+  flex: 0 1 auto;
+  min-height: 0;
+  font-size: var(--fs-xs);
+}
+.project-meta .project-branch svg,
+.project-meta .project-sync svg {
+  width: var(--fs-xs);
+  height: var(--fs-xs);
+}
 
 .project-foot {
   display: flex;
   align-items: center;
-  gap: var(--s-3);
+  gap: var(--s-4);
   margin-top: auto;
   padding-top: var(--s-3);
   border-top: var(--hairline) solid var(--glass-border);
   font-size: var(--fs-xs);
   color: var(--text-3);
+}
+/* on a card the foot is a band across its bottom edge: terminals, git state, last opened */
+.project-card.card .project-foot {
+  margin: auto calc(-1 * var(--s-5)) calc(-1 * var(--s-5));
+  padding: var(--s-3) var(--s-5);
+  border-radius: 0 0 calc(var(--r-xl) - var(--hairline)) calc(var(--r-xl) - var(--hairline));
+  background: var(--card-foot-bg);
+}
+/* Clean or changed: a dot and a word, quieter than a pill on every card */
+.project-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.project-state.is-dirty {
+  color: var(--tint-warning-text);
+}
+.project-git .project-state {
+  margin-left: auto;
 }
 .project-activity {
   display: flex;
@@ -1125,6 +1496,22 @@
   gap: var(--s-2);
   min-width: 0;
   white-space: nowrap;
+  /* a narrow card: the board count gives way, it never runs under the git state */
+  overflow: hidden;
+}
+.project-activity .status {
+  flex: 0 0 auto;
+}
+.project-boards {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* a card too narrow for terminals, boards, git state and last opened in one line: no board count */
+@container pcard (max-width: 479px) {
+  .project-boards {
+    display: none;
+  }
 }
 .project-activity .status {
   font-size: inherit;
@@ -1265,7 +1652,7 @@
   position: relative;
   flex: none;
   margin: calc(-1 * var(--s-5)) calc(-1 * var(--s-5)) 0;
-  aspect-ratio: 3 / 1;
+  aspect-ratio: 12 / 5;
   overflow: hidden;
   border-radius: calc(var(--r-xl) - var(--hairline)) calc(var(--r-xl) - var(--hairline)) 0 0;
   border-bottom: var(--hairline) solid var(--glass-border);
@@ -1286,6 +1673,8 @@
 .project-cover img {
   position: absolute;
   inset: 0;
+  /* above the middle: heads near the top are kept, the ground under the name's strip goes */
+  object-position: 50% 30%;
 }
 .project-cover img.is-loaded,
 .project-icon img.is-loaded {
@@ -2011,4 +2400,233 @@ textarea.control.prose {
 }
 .live-pop .popover-head h2 {
   font-size: var(--fs-md);
+}
+
+/* A cover made as a background (DESIGN.md §3.11 Cover): the name and tagline sit on a glass plate
+   across the bottom of the cover, the same margin on the left, right and bottom, in the same type
+   and colours on every project. Sizes follow the cover's own height, so a wide card and the
+   dialog's preview match. */
+.project-cover.has-title {
+  container-type: size;
+  --cover-m: 6.4cqh;
+}
+.cover-frame {
+  position: absolute;
+  left: var(--cover-m);
+  right: var(--cover-m);
+  bottom: var(--cover-m);
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1.2cqh;
+  padding: 4.4cqh 4.8cqh 4.8cqh;
+  border-radius: var(--r-md);
+  background: rgba(12, 12, 14, 0.5);
+  border: var(--hairline) solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  pointer-events: none;
+}
+.cover-title,
+.cover-tagline {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cover-title {
+  font-family: 'Outfit Variable', var(--font-ui);
+  font-size: 13.2cqh;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  color: #fff;
+}
+.cover-tagline {
+  font-family: var(--font-ui);
+  font-size: 7cqh;
+  font-weight: var(--fw-medium);
+  line-height: 1.25;
+  letter-spacing: 0.005em;
+  color: rgba(255, 255, 255, 0.74);
+}
+/* Create with AI: the owner's optional context for the image */
+.art-context .field {
+  margin: 0;
+}
+.art-context-text.control {
+  font-family: inherit;
+  font-size: var(--fs-sm);
+}
+.art-context-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-3);
+}
+.art-context-hint > span:first-child {
+  flex: 1 1 auto;
+}
+.art-context-hint > span:last-child {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+/* =========================================================================
+   The islands header (DESIGN.md §3.4): the project as a chip with its icon, the workspaces and
+   Board | Code as pill tracks with the current one raised, the rest behind the hub's avatar
+   ========================================================================= */
+.app-header {
+  border-radius: var(--r-lg);
+}
+.app-header .project-switch {
+  gap: 7px;
+  padding: 0 var(--s-2) 0 6px;
+  border-color: transparent;
+  background: transparent;
+  font-weight: var(--fw-medium);
+}
+.app-header .project-switch:hover {
+  border-color: transparent;
+  background: var(--surface-hover);
+}
+.app-header .project-switch .editor-switch-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 10px;
+}
+.app-header .project-switch .editor-switch-meta {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-weight: var(--fw-regular);
+}
+/* the workspaces and their + are one track; Board | Code another */
+.ws-tabs-wrap,
+.board-views.segmented {
+  gap: 2px;
+  padding: 3px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--surface-hover);
+}
+.ws-tabs-wrap > .ws-tabs {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.ws-tabs-wrap > .ws-add {
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+}
+.ws-tabs-wrap > .ws-add:hover:not(:disabled) {
+  background: var(--surface-active);
+  color: var(--text);
+}
+.ws-tab-btn {
+  border-radius: 7px;
+}
+.ws-tab.active .ws-tab-btn,
+.board-views .segmented-item[aria-current='page'] {
+  background: var(--tile-bg);
+  color: var(--text);
+  box-shadow:
+    var(--raise-shadow),
+    0 0 0 var(--hairline) var(--tile-border);
+}
+.board-views .segmented-item {
+  border-radius: 7px;
+  font-weight: var(--fw-medium);
+}
+.app-header .header-right .menu-trigger.nb-avatar-btn {
+  margin-left: var(--s-1);
+}
+.ws-tabs-wrap > .ws-add {
+  width: 28px;
+  height: 28px;
+}
+/* a finger: the header's + and Board | Code are 40 (DESIGN.md §4) */
+:root[data-input='touch'] .ws-tabs-wrap > .ws-add {
+  width: 40px;
+  height: 40px;
+}
+:root[data-input='touch'] .board-views .segmented-item {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+/* ---- the header's chips (DESIGN.md §3.4), as the agreed mockup: This PC, usage, agents and the
+   connection one size, the number bold, what follows it quieter. A finger keeps its 40 px. ---- */
+.app-header :is(.host-pill, .usage-pill, .live-chip, .conn-chip) {
+  height: var(--h-header-chip);
+  padding: 0 10px;
+  gap: 6px;
+  font-family: var(--font-ui);
+  font-size: var(--fs-header-chip);
+  font-weight: var(--fw-regular);
+}
+.app-header :is(.host-pill, .live-chip, .conn-chip) {
+  border: var(--hairline) solid var(--glass-border);
+  border-radius: var(--r-pill);
+  background: var(--surface-hover);
+  color: var(--text-2);
+}
+.app-header :is(.host-pill, .live-chip, .conn-chip):hover,
+.app-header :is(.host-pill, .conn-chip).is-open {
+  background: var(--surface-active);
+  border-color: var(--glass-border-strong);
+}
+.app-header .host-pill-num:not(.host-pill-temp),
+.app-header .live-chip-count .tabular {
+  font-weight: var(--fw-semibold);
+  color: var(--text);
+}
+.app-header .live-chip-count {
+  gap: 0.3em;
+}
+.app-header .live-chip-sub {
+  color: var(--text-3);
+}
+/* an agent at work is the blue dot, not a green chip */
+.app-header .live-chip.has-active {
+  border-color: var(--glass-border);
+  background: var(--surface-hover);
+  color: var(--text-2);
+}
+/* usage: all in the CLI's colour, "45% 2h" */
+.app-header .usage-pill {
+  color: var(--usage-accent);
+}
+.app-header .usage-pill-pct {
+  color: var(--usage-accent);
+  font-weight: var(--fw-semibold);
+}
+.app-header .usage-pill .agent-mark {
+  width: 14px;
+  height: 14px;
+}
+/* the connection: bars, then the milliseconds in mono */
+.app-header .conn-chip .conn-text.tabular {
+  font-family: var(--font-mono);
+  font-size: var(--fs-header-chip);
+  font-weight: var(--fw-medium);
+  color: var(--text);
+}
+.app-header .conn-chip.lvl-fair .conn-text,
+.app-header .conn-chip.lvl-poor .conn-text {
+  color: var(--net-level);
+}
+/* a phone, as its mockup: tight chips, the usage as its number alone */
+:root[data-layout='phone'] .app-header :is(.host-pill, .usage-pill, .live-chip, .conn-chip) {
+  padding: 0 var(--s-2);
+  gap: var(--s-1);
+}
+:root[data-layout='phone'] .app-header .usage-pill .agent-mark {
+  display: none;
+}
+/* a finger needs the whole square, also for a chip that is one digit */
+:root[data-input='touch'] .app-header :is(.host-pill, .usage-pill, .live-chip, .conn-chip) {
+  min-width: var(--h-header-chip);
+  justify-content: center;
 }

@@ -6,7 +6,8 @@
 //   terminal node, whose id is remapped for older history entries)
 // - selection lives here too, so keyboard shortcuts, menus and tiles agree on it
 
-import { api, errorMessage } from '../api';
+import { api, errorMessage, isCode } from '../api';
+import { NEEDS_PROVIDER } from '../nextcode/engines';
 import { toast } from '../components/Toast';
 import { newId } from '../lib/ids';
 import { projectParts } from '../lib/parts';
@@ -152,7 +153,7 @@ export class BoardController {
     return this.sync.state.nodes;
   }
   node(id: string): BoardNode | undefined {
-    return this.sync.state.nodes.find((n) => n.id === id);
+    return this.sync.node(id);
   }
 
   private onState() {
@@ -171,8 +172,8 @@ export class BoardController {
       this.flushRestores();
     }
     if (this.selection.size) {
-      const ids = new Set(this.nodes.map((n) => n.id));
-      const kept = [...this.selection].filter((id) => ids.has(id));
+      // per selected id, not per node: this runs on every drag frame
+      const kept = [...this.selection].filter((id) => this.sync.node(id));
       if (kept.length !== this.selection.size) this.select(kept);
     }
   }
@@ -470,7 +471,7 @@ export class BoardController {
       }
       return s;
     } catch (err) {
-      toast.error(`Could not start the terminal: ${errorMessage(err)}`);
+      toast.error(`Could not start the terminal: ${isCode(err, 'nextcode_needs_provider') ? NEEDS_PROVIDER : errorMessage(err)}`);
       return null;
     }
   }

@@ -548,7 +548,10 @@ func TestProjectArt(t *testing.T) {
 	if st, _ := h.do("POST", "/api/projects/p_missing000/art", map[string]any{"kind": "cover"}, nil); st != 404 {
 		t.Fatalf("missing project %d", st)
 	}
-	st, j := h.do("POST", "/api/projects/"+pid+"/art", map[string]any{"kind": "cover"}, nil)
+	if st, b := h.do("POST", "/api/projects/"+pid+"/art", map[string]any{"kind": "cover", "context": strings.Repeat("x", 1001)}, nil); st != 400 || b["code"] != "bad_context" {
+		t.Fatalf("long context %d %v", st, b)
+	}
+	st, j := h.do("POST", "/api/projects/"+pid+"/art", map[string]any{"kind": "cover", "context": "  A greenhouse at dawn,\x07 misted leaves.  "}, nil)
 	if st != 202 || j["purpose"] != "projectArt" || j["projectId"] != pid {
 		t.Fatalf("art %d %v", st, j)
 	}
@@ -561,9 +564,17 @@ func TestProjectArt(t *testing.T) {
 	if got.Cover == nil || got.Cover.Source != "ai" || got.Cover.AssetID != res["assetId"] || !h.srv.isImageAsset(got.Cover.AssetID) {
 		t.Fatalf("cover %+v", got.Cover)
 	}
+	// a background: the clients set the name over it, with the tool's tagline
+	if !got.Cover.Title || got.Cover.Tagline != "Plants watered on time" || res["title"] != true || res["tagline"] != "Plants watered on time" {
+		t.Fatalf("cover title %+v, result %v", got.Cover, res)
+	}
 	prompt, _ := os.ReadFile(filepath.Join(logDir, "prompt"))
 	if !strings.Contains(string(prompt), "Waters balcony plants") || strings.Contains(string(prompt), "hidden-value") {
 		t.Fatalf("prompt %s", prompt)
+	}
+	// the owner's context, cleaned, as the owner's word after the brief
+	if !strings.Contains(string(prompt), "<<<OWNER\nA greenhouse at dawn, misted leaves.\nOWNER>>>") {
+		t.Fatalf("prompt without the context: %s", prompt)
 	}
 	argv, _ := os.ReadFile(filepath.Join(logDir, "argv"))
 	if !strings.Contains(string(argv), "--sandbox\nread-only\n") {
@@ -679,5 +690,9 @@ home="${CODEX_HOME:-$HOME/.codex}"
 mkdir -p "$home/generated_images/01a2b3c4-1111-7222-8333-444455556666"
 f="$home/generated_images/01a2b3c4-1111-7222-8333-444455556666/exec-$$.png"
 cp "$FAKE_PNG" "$f"
+out=""
+prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && printf '%s\nPlants watered on time\n' "$f" > "$out"
 echo "$f"
 `

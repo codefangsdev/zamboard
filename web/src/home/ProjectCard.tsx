@@ -3,8 +3,8 @@
 // line; terminals, boards and last opened at the foot. The whole card opens the project, or in
 // select mode picks it (§3.18).
 
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
-import { useWarmIntent, warmProject } from '../agents/warm';
+import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { useWarmIntent } from '../agents/warm';
 import { api, errorMessage } from '../api';
 import { Icon, type IconName } from '../components/Icon';
 import { Menu } from '../components/Menu';
@@ -12,18 +12,20 @@ import { NAME_MAX } from '../components/ProjectBar';
 import { SelectBox, type SelectMode } from '../components/SelectBar';
 import { toast } from '../components/Toast';
 import { formatDateTime, timeAgoShort } from '../lib/format';
-import { boardPath, lastWorkspace, navigate } from '../lib/router';
+import { lastWorkspace } from '../lib/router';
 import { projectParts } from '../lib/parts';
 import { renameTo, useRenameDraft } from '../lib/renameDraft';
 import type { GitInfo, Project } from '../lib/types';
 import { isActive } from '../agents/state';
-import { store, useMachines, useRunningSessions } from '../store';
+import { store, useBadgeOf, useMachines, useRunningCount } from '../store';
 import { gitApi } from '../studio/api';
 import { ArtDialog } from './ArtDialog';
+import { BadgeDialog, BadgeMark } from './badges';
 import { FolderPath } from './FolderPath';
+import { openBoard, openCode, openProject } from './OpenChoice';
 import { OrganizeDialog } from './GroupDialogs';
 import { PartsDialog } from './PartsDialog';
-import { PartsGitLine, PartsLine, usePartsGit } from './PartsLine';
+import { PartsGitLine, PartsLine, partsGitState, usePartsGit } from './PartsLine';
 import { ProjectCover, ProjectIcon } from './ProjectArt';
 import { RemoveDialog } from './RemoveDialog';
 
@@ -81,18 +83,32 @@ function useGit(id: string, offline: boolean, skip = false) {
   return state;
 }
 
-export function openProject(p: Project) {
-  const last = lastWorkspace(p.id);
-  const ws = p.workspaces?.find((w) => w.id === last) ?? p.workspaces?.[0];
-  warmProject(p.id, ws?.id); // its agents start while the board loads
-  navigate(boardPath(p.id, ws?.id));
+// opening asks the hub's ui.openProjectsIn which view (OpenChoice.tsx)
+export { openProject };
+
+/** Clean or how many files changed, as a dot and a word: on a card in its foot, in a row in the Git column. */
+export function GitStateMark({ text, dirty }: { text: string; dirty: boolean }) {
+  return (
+    <span className={`project-state ${dirty ? 'is-dirty' : 'is-clean'}`}>
+      <span className={`dot ${dirty ? 'dot-warning' : 'dot-success'}`} aria-hidden="true" />
+      {text}
+    </span>
+  );
+}
+
+function gitStateOf(git: GitState | null, offline: boolean): { text: string; dirty: boolean } | null {
+  if (offline || !git || git.error || git.info?.error) return null;
+  const changed = git.nested ? git.nested.changed : git.info?.isRepo ? git.info.changed : null;
+  if (changed == null) return null;
+  return { text: changed ? `${changed} changed` : 'Clean', dirty: changed > 0 };
 }
 
 function ChangedBadge({ changed }: { changed: number }) {
-  return <span className={`badge ${changed ? 'badge-warning' : 'badge-success'}`}>{changed ? `${changed} changed` : 'Clean'}</span>;
+  return <GitStateMark text={changed ? `${changed} changed` : 'Clean'} dirty={changed > 0} />;
 }
 
-function GitLine({ git, offline }: { git: GitState | null; offline: boolean }) {
+/** Where the git stands. A card shows Clean or changed in its foot instead (`noState`). */
+function GitLine({ git, offline, noState }: { git: GitState | null; offline: boolean; noState?: boolean }) {
   const info = git?.info;
   let body;
   if (offline) body = <span className="project-note">Machine offline</span>;
@@ -105,7 +121,7 @@ function GitLine({ git, offline }: { git: GitState | null; offline: boolean }) {
           <Icon name="branch" />
           <span className="project-branch-name">{git.nested.count === 1 ? '1 repository' : `${git.nested.count} repositories`}</span>
         </span>
-        <ChangedBadge changed={git.nested.changed} />
+        {!noState && <ChangedBadge changed={git.nested.changed} />}
       </>
     );
   } else if (!info?.isRepo) body = <span className="project-note">No git repository</span>;
@@ -130,7 +146,7 @@ function GitLine({ git, offline }: { git: GitState | null; offline: boolean }) {
             <span className="sr-only"> behind</span>
           </span>
         )}
-        <ChangedBadge changed={info.changed} />
+        {!noState && <ChangedBadge changed={info.changed} />}
       </>
     );
   }
@@ -144,6 +160,9 @@ function terminalsText(p: Project, active: number, idle: number): string {
   if (p.sessionCount > 0) return p.sessionCount === 1 ? '1 terminal' : `${p.sessionCount} terminals`;
   return 'No terminals';
 }
+
+/** The longest tagline, as the hub takes it (project.MaxTagline). */
+const TAGLINE_MAX = 60;
 
 /** A card shows this many tags, and says how many more there are. */
 const TAGS_SHOWN = 3;
@@ -211,15 +230,21 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
           return { icon: 'server', label: `${ids.length} machine${ids.length === 1 ? '' : 's'}`, title: `On ${names.join(', ')}` };
         })()
       : undefined;
-  const consoles = useRunningSessions().filter((s) => s.projectId === p.id);
-  const activeCount = consoles.filter(isActive).length;
-  const idleCount = consoles.length - activeCount;
+  // counts, not the list: a card renders again only when its own numbers change
+  const consoleCount = useRunningCount((s) => s.projectId === p.id);
+  const activeCount = useRunningCount((s) => s.projectId === p.id && isActive(s));
+  const idleCount = consoleCount - activeCount;
   const [renaming, setRenaming] = useState(false);
   const draft = useRenameDraft(p.name);
+  // the line under the name on the cover: one set by hand, else the one Create with AI gave it
+  const liveTagline = p.tagline || p.cover?.tagline || '';
+  const tagDraft = useRenameDraft(liveTagline);
   const [confirm, setConfirm] = useState(false);
   const [organizing, setOrganizing] = useState(false);
   const [partsOpen, setPartsOpen] = useState(false);
   const [artOpen, setArtOpen] = useState(false);
+  const [badgeOpen, setBadgeOpen] = useState(false);
+  const badge = useBadgeOf(p);
   const live = useRef(false);
   const selecting = !!select?.on;
   const selected = !!select?.has(p.id);
@@ -237,17 +262,43 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
     setRenaming(false);
     // renamed elsewhere while the field was open and not typed in: nothing to save
     const v = renameTo(draft.typed(), p.name, NAME_MAX);
+    // a tagline may be emptied: the cover's own shows again
+    const typedTag = tagDraft.typed();
+    const t = typedTag === null ? null : typedTag.replace(/\s+/g, ' ').trim().slice(0, TAGLINE_MAX);
     draft.reset();
-    if (!v) return;
+    tagDraft.reset();
+    const body: { name?: string; tagline?: string } = {};
+    if (v) body.name = v;
+    if (t !== null && t !== liveTagline) body.tagline = t;
+    if (!body.name && body.tagline === undefined) return;
     try {
-      store.upsertProject(await api.updateProject(p.id, { name: v }));
+      store.upsertProject(await api.updateProject(p.id, body));
     } catch (err) {
       toast.error(`Could not rename ${p.name}: ${errorMessage(err)}`);
     }
   };
+  // leaving one field for the other is not leaving the rename
+  const renameBlur = (e: FocusEvent<HTMLInputElement>) => {
+    if ((e.relatedTarget as HTMLElement | null)?.dataset?.rename === p.id) return;
+    void rename();
+  };
+  const renameKeys = (e: KeyboardEvent<HTMLInputElement>) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') void rename();
+    if (e.key === 'Escape') {
+      live.current = false;
+      draft.reset();
+      tagDraft.reset();
+      setRenaming(false);
+    }
+  };
 
   const wsCount = p.workspaces?.length ?? 0;
+  // a card says Clean or changed in its foot; a row says it in its Git column
+  const footState = row ? null : multi ? partsGitState(partsGit) : gitStateOf(git, offline);
   const branch = multi ? '' : git?.info?.isRepo ? git.info.branch : '';
+  const marks = <ProjectMarks p={p} place={machinesPlace ?? place} activeTag={activeTag} onTag={onTag} />;
+  const gitLine = multi ? <PartsGitLine git={partsGit} noState={!row} /> : <GitLine git={git} offline={offline} noState={!row} />;
   // a hand on its card: its asleep agents start before the click lands (ROADMAP #50)
   const warmIntent = useWarmIntent(p.id, p.workspaces?.find((w) => w.id === lastWorkspace(p.id))?.id ?? p.workspaces?.[0]?.id);
 
@@ -274,6 +325,7 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
         <div className="project-id">
           <ProjectIcon project={p} />
           <div className="project-title">
+            <div className="project-name-line">
             {renaming ? (
               <input
                 className="control control-sm"
@@ -281,18 +333,11 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
                 autoFocus
                 maxLength={NAME_MAX}
                 aria-label="Project name"
+                data-rename={p.id}
                 onFocus={(e) => e.currentTarget.select()}
                 onChange={(e) => draft.set(e.target.value)}
-                onBlur={() => void rename()}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === 'Enter') e.currentTarget.blur();
-                  if (e.key === 'Escape') {
-                    live.current = false;
-                    draft.reset();
-                    setRenaming(false);
-                  }
-                }}
+                onBlur={renameBlur}
+                onKeyDown={renameKeys}
               />
             ) : (
               <h3 className="truncate">
@@ -312,18 +357,47 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
                   title={selecting ? `${selected ? 'Clear' : 'Select'} ${p.name}` : `Open ${p.name}\n${multi ? projectParts(p).map((pt) => `${pt.name}: ${pt.path}`).join('\n') : p.path}${branch ? `\nBranch ${branch}` : ''}`}
                 >
                   {p.name}
+                  {/* a card shows its badge on the cover, which a screen reader skips */}
+                  {badge && !row && <span className="sr-only">, {badge.name}</span>}
                 </button>
               </h3>
             )}
-            {multi ? <PartsLine project={p} git={partsGit} onEdit={() => setPartsOpen(true)} machinesShown={!!machinesPlace} /> : <FolderPath path={p.path} />}
-            <ProjectMarks p={p} place={machinesPlace ?? place} activeTag={activeTag} onTag={onTag} />
+            {badge && row && !renaming && <BadgeMark badge={badge} className="row-badge" />}
+            </div>
+            {renaming && (
+              <input
+                className="control control-sm project-tagline-input"
+                value={tagDraft.value}
+                maxLength={TAGLINE_MAX}
+                placeholder="Tagline on the cover (optional)"
+                aria-label="Tagline"
+                data-rename={p.id}
+                onChange={(e) => tagDraft.set(e.target.value)}
+                onBlur={renameBlur}
+                onKeyDown={renameKeys}
+              />
+            )}
+            {multi ? (
+              <PartsLine project={p} git={partsGit} onEdit={() => setPartsOpen(true)} machinesShown={!!machinesPlace} />
+            ) : row ? (
+              <FolderPath path={p.path} />
+            ) : (
+              <span className="project-pathline">
+                <Icon name="folder" />
+                <FolderPath path={p.path} />
+              </span>
+            )}
+            {row && marks}
           </div>
         </div>
         <Menu
           className="card-menu"
           label={`Actions for ${p.name}`}
           items={[
-            { label: 'Open', icon: 'folderOpen', onSelect: () => openProject(p) },
+            // both views, whatever the hub's setting says (DESIGN.md §3.19)
+            { label: 'Open in Code view', icon: 'code', onSelect: () => openCode(p) },
+            { label: 'Open in Board view', icon: 'grid', onSelect: () => openBoard(p) },
+            'sep',
             {
               label: 'Rename',
               icon: 'pencil',
@@ -334,6 +408,7 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
               },
             },
             { label: 'Group and tags…', icon: 'tag', onSelect: () => setOrganizing(true) },
+            { label: 'Badge…', icon: 'bookmark', onSelect: () => setBadgeOpen(true) },
             { label: 'Parts…', icon: 'layers', onSelect: () => setPartsOpen(true) },
             { label: 'Cover & icon…', icon: 'image', onSelect: () => setArtOpen(true) },
             ...(select ? [{ label: 'Select', icon: 'selectAll' as const, onSelect: () => select.start(p.id) }] : []),
@@ -343,7 +418,15 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
         />
       </header>
 
-      {multi ? <PartsGitLine git={partsGit} /> : <GitLine git={git} offline={offline} />}
+      {/* a card puts where it is and its git on one line under the name, as a row's columns do */}
+      {row ? (
+        gitLine
+      ) : (
+        <div className="project-meta">
+          {marks}
+          {gitLine}
+        </div>
+      )}
 
       <footer className="project-foot">
         <span className="project-activity">
@@ -353,10 +436,14 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
               {terminalsText(p, activeCount, idleCount)}
             </span>
           ) : (
-            <span>{terminalsText(p, 0, idleCount)}</span>
+            <span className="status">
+              <span className="dot dot-grey" aria-hidden="true" />
+              {terminalsText(p, 0, idleCount)}
+            </span>
           )}
           {wsCount > 1 && <span className="project-boards">{wsCount} boards</span>}
         </span>
+        {!row && footState && <GitStateMark {...footState} />}
         <span className="project-time tabular" title={`Opened ${formatDateTime(p.lastOpenedAt)}`}>
           {active && <span className="project-last">Last opened · </span>}
           {timeAgoShort(p.lastOpenedAt)}
@@ -366,6 +453,7 @@ export function ProjectCard({ project: p, row, active, offline = false, place, a
       {organizing && <OrganizeDialog project={p} onClose={() => setOrganizing(false)} />}
       {partsOpen && <PartsDialog project={p} onClose={() => setPartsOpen(false)} />}
       {artOpen && <ArtDialog project={p} onClose={() => setArtOpen(false)} />}
+      {badgeOpen && <BadgeDialog project={p} onClose={() => setBadgeOpen(false)} />}
       {confirm && <RemoveDialog projects={[p]} onClose={() => setConfirm(false)} />}
     </article>
   );

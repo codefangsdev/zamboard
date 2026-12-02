@@ -12,6 +12,8 @@ import type { Job } from './orch/types';
 import type {
   AddMachine,
   Agent,
+  HostPoint,
+  HostSnapshot,
   AgentInput,
   AttentionList,
   CloseAllPreview,
@@ -42,6 +44,7 @@ import type {
   Health,
   Hub,
   HubUpdate,
+  UpdateReminder,
   CreatedInstance,
   InstancesList,
   NewInstanceBody,
@@ -56,6 +59,7 @@ import type {
   MergePreview,
   ModelList,
   Project,
+  ProjectBadge,
   ProjectGroup,
   SandboxStatus,
   Session,
@@ -171,6 +175,14 @@ async function send<T>(method: Method, path: string, body?: unknown, opts: Reque
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    // a file the browser may not read breaks the upload off the same way as a lost connection
+    if (opts.rawType && body instanceof Blob) {
+      const why = await unreadable(body);
+      if (why) throw new ApiError(0, why, 'upload_unreadable');
+    }
+    // a proxy that refuses a body this big answers 413 at once and cuts the upload off, which
+    // the browser reports as a network error
+    if (isBigUpload(body, opts)) throw new ApiError(0, proxyLimit(body as Blob, false), 'upload_cut');
     throw new ApiError(0, 'Cannot reach the hub (network error)');
   }
 
@@ -186,6 +198,8 @@ async function send<T>(method: Method, path: string, body?: unknown, opts: Reque
 
   if (!res.ok) {
     const obj = data && typeof data === 'object' ? (data as { error?: unknown; code?: unknown }) : {};
+    // a 413 without the hub's JSON is a proxy's, in front of it
+    if (res.status === 413 && typeof obj.error !== 'string' && opts.rawType && body instanceof Blob) throw new ApiError(413, proxyLimit(body, true), 'upload_too_large');
     const msg = typeof obj.error === 'string' ? obj.error : res.statusText || `HTTP ${res.status}`;
     if (res.status === 401 && !opts.noRedirect && !onAuthPage()) {
       unauthorizedHandler();
@@ -193,6 +207,38 @@ async function send<T>(method: Method, path: string, body?: unknown, opts: Reque
     throw new ApiError(res.status, msg, typeof obj.code === 'string' ? obj.code : '', obj as Record<string, unknown>);
   }
   return data as T;
+}
+
+/**
+ * Why the browser cannot read a file it was to upload, or '' when it can. A file pasted or
+ * dropped from another app is a file on disk that the browser opens only while it uploads:
+ * one in the app's own folder, which the system may keep the browser out of (Telegram on a
+ * Mac copies a photo as such a file), or one gone since, fails there.
+ */
+async function unreadable(body: Blob): Promise<string> {
+  try {
+    // a byte is enough; a file gone before its size was known says it is empty, and reading
+    // all of it fails there
+    await (body.size ? body.slice(0, 1) : body).arrayBuffer();
+    return '';
+  } catch (err) {
+    const name = err instanceof DOMException ? err.name : 'Error';
+    if (name === 'NotFoundError') return `the file is no longer there (${name}), so it was not uploaded. Copy it again, or save it first and paste or drop the saved file.`;
+    return `the browser was not able to read this file (${name}), so it was not uploaded. A file copied in another app, such as a photo in Telegram, can stay in that app's own folder, where the system may not let the browser read it. Save it from that app first, then paste or drop the saved file.`;
+  }
+}
+
+/** nginx's default client_max_body_size: a bigger upload that fails may have met a proxy's limit. */
+const PROXY_DEFAULT_LIMIT = 1024 * 1024;
+
+function isBigUpload(body: unknown, opts: RequestOptions): boolean {
+  return !!opts.rawType && body instanceof Blob && body.size > PROXY_DEFAULT_LIMIT;
+}
+
+/** What to say when a proxy in front of the hub refused an upload (or cut it off). */
+function proxyLimit(body: Blob, refused: boolean): string {
+  const mb = (body.size / 1024 / 1024).toFixed(1);
+  return `${refused ? 'A proxy in front of the hub refused' : 'The connection broke during'} this ${mb} MB upload${refused ? '' : ', which is what a proxy in front of the hub does when it allows less'}. nginx takes 1 MB unless told more: add client_max_body_size 25m; to the hub's server block.`;
 }
 
 const get = <T>(path: string, opts?: RequestOptions) => request<T>('GET', path, undefined, opts);
@@ -236,14 +282,19 @@ export const api = {
   setup: (code: string, password: string, hubName: string) =>
     post<Ok>('/api/setup', { code, password, hubName }, { noRedirect: true }),
   hub: () => get<Hub>('/api/hub'),
+  /** This PC's reading with the consoles using the most; history: the last hour too. */
+  hostResources: (history = false) => get<{ host: HostSnapshot; history?: HostPoint[] }>(`/api/host/resources${history ? '?history=1' : ''}`),
   /** The instances of This PC and the ports a new one would get (admin). */
   instances: () => get<InstancesList>('/api/instances'),
   /** New instance… (admin, this instance's password again): its single-use setup link. */
   createInstance: (body: NewInstanceBody) => post<CreatedInstance>('/api/instances', body),
   /** Whether a newer release is out; the hub asks GitHub at most once an hour. */
-  hubUpdate: () => get<HubUpdate>('/api/hub/update'),
+  /** fresh: About this hub's Check for updates, GitHub asked now (not within 30 s of the last check). */
+  hubUpdate: (fresh = false) => get<HubUpdate>(fresh ? '/api/hub/update?fresh=1' : '/api/hub/update'),
   /** Install it (admin): a job, then the hub restarts. */
   startHubUpdate: (version: string) => post<Job>('/api/hub/update', { version }),
+  /** The update popup's answer (admin): skip that release for good, or put it off for a day. */
+  remindHubUpdate: (body: { action: 'skip'; version: string } | { action: 'later' }) => post<UpdateReminder>('/api/hub/update/remind', body),
 
   // auth
   login: (password: string) => post<Ok>('/api/auth/login', { password }, { noRedirect: true }),
@@ -360,7 +411,7 @@ export const api = {
   archivedProjects: () => get<Project[] | null>('/api/projects?archived=1').then((p) => p ?? []),
   updateProject: (
     id: string,
-    body: { name?: string; opened?: boolean; groupId?: string; tags?: string[]; sandbox?: string; partAccess?: string; cover?: { assetId: string } | null; icon?: { assetId: string } | null },
+    body: { name?: string; opened?: boolean; groupId?: string; tags?: string[]; badgeId?: string; tagline?: string; sandbox?: string; partAccess?: string; cover?: { assetId: string } | null; icon?: { assetId: string } | null },
   ) => patch<Project>(`/api/projects/${enc(id)}`, body),
   archiveProject: (id: string) => post<Project>(`/api/projects/${enc(id)}/archive`),
   /** 409 not_archived when it was not. */
@@ -369,7 +420,7 @@ export const api = {
   /** Whether "Create with AI" can make an image (Codex on This PC with image generation on). */
   artCapability: () => get<ArtCapability>('/api/art/capability'),
   /** 202 with the job; 409 while one runs for that project and kind, 412 no_image_tool. */
-  createArt: (id: string, kind: ArtKind) => post<Job>(`/api/projects/${enc(id)}/art`, { kind }),
+  createArt: (id: string, kind: ArtKind, context?: string) => post<Job>(`/api/projects/${enc(id)}/art`, context ? { kind, context } : { kind }),
   job: (id: string) => get<Job>(`/api/jobs/${enc(id)}`),
   cancelJob: (id: string) => post<Job>(`/api/jobs/${enc(id)}/cancel`),
   createPart: (id: string, body: { name: string; machineId: string; path: string }) => post<Project>(`/api/projects/${enc(id)}/parts`, body),
@@ -381,6 +432,10 @@ export const api = {
   createProjectGroup: (body: { name: string; parentId?: string }) => post<ProjectGroup>('/api/project-groups', body),
   updateProjectGroup: (id: string, body: { name?: string; parentId?: string }) => patch<ProjectGroup>(`/api/project-groups/${enc(id)}`, body),
   deleteProjectGroup: (id: string) => del<{ ok: boolean }>(`/api/project-groups/${enc(id)}`),
+  createProjectBadge: (body: { name: string; color: string; icon?: string }) => post<ProjectBadge>('/api/project-badges', body),
+  updateProjectBadge: (id: string, body: { name?: string; color?: string; icon?: string }) => patch<ProjectBadge>(`/api/project-badges/${enc(id)}`, body),
+  /** The projects that carried it carry none. */
+  deleteProjectBadge: (id: string) => del<{ ok: boolean }>(`/api/project-badges/${enc(id)}`),
   /** What is inside each group moves up a level. */
   bulkProjectGroups: (ids: string[]) => post<BulkResponse>('/api/project-groups/bulk', { ids, action: 'delete' }).then(bulkResults),
   /** Without `permanent` the hub archives it (the safe default); folders on disk are never touched. */

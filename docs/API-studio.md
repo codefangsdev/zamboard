@@ -27,7 +27,7 @@ Additions to [API.md](API.md), [API-board.md](API-board.md), [API-agents.md](API
 
 ```jsonc
 { "id": "jb_…", "kind": "runner"|"git"|"publish"|"usage",
-  "purpose": "document",   // runner: "document"|"diagram"|"memory-scan"|"memory-init"|"memory-refresh"|"loop-goal"|"planner"|"handoff-summary"|"commit-subject"|"thread-summary"|"code-*" (§7.4)
+  "purpose": "document",   // runner: "document"|"diagram"|"memory-scan"|"memory-init"|"memory-refresh"|"loop-goal"|"planner"|"handoff-summary"|"commit-subject"|"thread-summary"|"chat-summary"|"code-*" (§7.4)
   "projectId": "p_…", "machineId": "local", "agent": "claude",
   "state": "queued"|"running"|"done"|"failed"|"cancelled",
   "progress": { "phase": "launching"|"thinking"|"writing"|"finishing"|"pushing"|"…", "text": "Writing…", "pct": null },
@@ -57,8 +57,8 @@ Decision: the built-ins use **headless mode** (more reliable than reading the TU
 
 - The `planner` purpose and other purposes without streaming may use `--output-format json` (one result object) instead of `stream-json`.
 - **Never**: `--dangerously-*`, `yoloArgs`, NextBoard `--settings` hooks, `--bare` (asserted in `TestRunnerArgvNeverUnsafe`, as are `bypassPermissions`, `acceptEdits`, `danger-full-access`, `--approve-for-me`).
-- Phase 5 implementation: `internal/jobs` (Job + queue + runner) and `machine.Exec`; endpoints `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel` (`404 job_not_found`), events `job` (state changes immediately, progress ≤ 2×/s) and `jobOutput`. There is no job-creating endpoint yet (jobs are created by Phase 6/7 purposes through `SubmitRunner`). A `queued`/`running` job when the hub stops/starts → `failed` with `code:"hub_restart"`. Purpose time limits: planner 45 s, handoff-summary 4 min, thread-summary 30 s, the rest 10 min / idle 200 s.
-- Tool policy per purpose: `document`, `diagram`, `memory-scan`, `memory-init`, `memory-refresh` → read-only (`Read,Glob,Grep`), write/exec tools refused; `planner`, `loop-goal`, `handoff-summary`, `commit-subject`, `thread-summary` → no tools (`--max-turns 1`).
+- Phase 5 implementation: `internal/jobs` (Job + queue + runner) and `machine.Exec`; endpoints `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel` (`404 job_not_found`), events `job` (state changes immediately, progress ≤ 2×/s) and `jobOutput`. There is no job-creating endpoint yet (jobs are created by Phase 6/7 purposes through `SubmitRunner`). A `queued`/`running` job when the hub stops/starts → `failed` with `code:"hub_restart"`. Purpose time limits: planner 45 s, handoff-summary 4 min, thread-summary 30 s, chat-summary 2 min (a lead chat resumed, API-orchestration §4.1; one at a time), the rest 10 min / idle 200 s.
+- Tool policy per purpose: `document`, `diagram`, `memory-scan`, `memory-init`, `memory-refresh` → read-only (`Read,Glob,Grep`), write/exec tools refused; `planner`, `loop-goal`, `handoff-summary`, `commit-subject`, `thread-summary`, `chat-summary` → no tools (`--max-turns 1`).
 - Machine: the project's machine (cwd = project path) for repo-based purposes; This PC for `planner` (cwd `<data>/runner/planner`). Handoff: see API-orchestration §9.
 - Profile: request `profileId` → default profile `settings.agents.profiles` → default login.
 - Progress from the stream: `system init` → `launching`; an `assistant` event with tool/thinking → `thinking`; first text → `writing` (+ `jobOutput`); `result` → `finishing`. Final text = the `result` field (Claude) / the last `agent_message` (Codex).
@@ -158,7 +158,7 @@ Errors: `409 gh_missing`, `409 gh_auth`, `409 no_github_remote`, `502 gh_failed`
 
 The `git` step from API-orchestration §3.4: `commitPush` = commit the files last checked in the panel (or `all` when there is no panel state), then push; `commit` with a message; `push`; `pull`. Typed by the user → immediate, no confirmation; from the planner → `risky` confirmation.
 
-New node `branches` `{ "projectId": "p_…" }`: current branch, ahead/behind, number of changed files, ≤ 200 local branches; click = switch, "New branch", delete = `branch -d`, "Panel" opens the Git panel.
+New node `branches` `{ "projectId": "p_…" }`: current branch, ahead/behind, number of changed files, ≤ 200 local branches; click = switch, "New branch", delete = `branch -d`, "Panel" opens the Git panel. In a project of several parts the card is about one part (`data.partId`), picked from rows of its parts (each with its repositories' state); the picked part's repositories are rows under it when it has several, as in §3.6. A project of one part shows only its repository rows, when it has several.
 
 ### 3.5 Hub implementation (Phase 7 part A) — deviations and verification
 
@@ -219,7 +219,7 @@ A project folder may be a parent folder holding several repositories, with or wi
 - Without a name: 0 repositories → the old message; 1 repository → that repository automatically; ≥ 2 → refused with the list of names and nothing runs. Never commits to every repository.
 - Thread messages for a repository below the project folder start with its path: `app-a: Push done.`
 
-**Web:** the repository choice is kept per project in the browser and shared by the pill, the Git panel, the Branches card and Source Control in the Code studio. The picker is hidden when there are fewer than two repositories. Explorer decorations and the editor gutter follow the chosen repository only.
+**Web:** the repository choice is kept per project in the browser and shared by the pill, the Git panel, the Branches card and Source Control in the Code studio. A part of two or more repositories lists them as **rows** (`git/RepoRows.tsx`: the folder, branch, ↑ ↓ and changed files, the chosen one marked), the same rows everywhere: under the Git panel's head in a project of one part, inside a part's section in a project of several, above the editor's Source control, and in the Branches card; no dropdown. A part of one repository or none shows no rows. Explorer decorations and the editor gutter follow the chosen repository only.
 
 **A parent folder that is not a repository:**
 - Go to file reads every repository below it (≤ 5 levels, ≤ 50 repositories) through its own git, so its `.gitignore` applies. The rest goes through `find` with the prune list, `source` stays `walk`.
@@ -227,7 +227,7 @@ A project folder may be a parent folder holding several repositories, with or wi
 - A folder that cannot be read drops only that folder, not the whole list or search.
 - The project's row on the home screen adds up the repositories below that folder.
 
-Explorer also dims ignored files in repositories below the parent folder: in a project that is not a work tree, `files/ignored` asks the git of each path's folder (≤ 16 folders per request). **Not yet:** Android and desktop have no picker yet; without `?repo=` the behavior is unchanged.
+Explorer also dims ignored files in repositories below the parent folder: in a project that is not a work tree, `files/ignored` asks the git of each path's folder (≤ 16 folders per request). **Not yet:** Android and desktop have no repository rows yet; without `?repo=` the behavior is unchanged.
 
 **Verification (This PC, 2026-11-03):** `go test -race ./internal/gitsvc` (`TestRepos*`, `TestSubRepo*`, `TestNestedInOuterRepo`, `TestInitRefusedAboveRepos`, `TestPick`), `internal/server TestGitMultiRepo`, `internal/orch TestGitSteps`. `NEXTBOARD_SSHD_TEST=1 go test ./internal/machine -run TestGitReposOverSSH` (temporary sshd, zsh login shell, folder names with spaces). Headless Chrome through Playwright against a temporary hub and Vite: parent folder, repository + nested, one repository, empty folder (panel, pill, Branches card, Source Control, command bar).
 
@@ -256,7 +256,7 @@ No new endpoint: each part's git is already served under its project ref (`<proj
 
 - **Several parts:** the panel (G) lists every part at once, in the project's order and under its own name. No part is marked as the main one. Each header shows the part's machine and its repository: branch, ahead/behind and the number of changed files. A part with several repositories (§3.6) shows one line per repository; a click picks that repository. A part with none says so. Opening the panel scans every part (`GET …~<part>/git/repos`). Refresh reads every part again.
 - **Opening a part:** each part opens and closes on its own, and several can be open at once. Which parts are open is kept per project in the browser (`nb.git.parts.<project>`). An open part has the whole panel for its picked repository: changes and diffs, commit, push, pull, fetch, publish to GitHub through the `gh` of that part's machine, discard and trash, and files over 100 MB. Its ticks go to its own `PUT …/git/selection`. Messages about a job say which part they are about (`Web: Push done.`).
-- **One part:** the panel looks as before, with the repository picker of §3.6.
+- **One part:** the panel looks as before; with several repositories they are rows under its head, as inside a part's section (§3.6).
 - **Branches, Stash, History, Discarded:** the sections of the editor's Source Control, closed until opened. History is the commit graph of the workbench (the same component, all branches or the current one, the right-click menu for checkout, branch, tag, merge, cherry-pick, revert and reset). A commit picked there, or a stash, shows its files with their line counts (`GET …/git/commits/{ref}`). **Open in editor** shows it in a tab of the editor card, with the diff of each file. When the card shows another part, a file of that commit moves the card to the commit's part.
 - **`github` event:** it carries only `projectId`. A part's publish card reads `GET …~<part>/github` again on each one, so a sign-in on another machine shows without a reload.
 
@@ -291,6 +291,7 @@ Formats the desktop app parses and that must stay stable: `var HUB = <JSON array
 ### 4.3 Listener and auth
 
 - One HTTP listener per preview in `settings.previews.portRange` (default 12320–12339), bound to the same address as the main listener; nginx provides HTTPS on the same port number. Closed after 30 minutes without requests when no `web` node refers to it.
+- **Unreachable from the browser:** the web tile and the Code view's Browser tab wait for the page's bridge; a live preview on screen that has not answered 4–6 s after it was launched shows a hint: "Blank page? This browser may not reach port N of <host>, where NextBoard shows the page. A proxy or tunnel in front of NextBoard that forwards only its own port blocks it.", with Open in the real browser (a site: the managed browser, streamed over the hub's own port), the site in a browser tab or the preview in a new tab, and Dismiss. NextBoard reached only through a tunnel (Cloudflare Tunnel, `tailscale serve`) cannot show previews in a frame until every preview port is forwarded too.
 - `/__nb/launch?t=` validates the token (single use, bound to the preview) → cookie `nb_pv` (`HttpOnly; SameSite=Lax; Path=/`, `Secure` when over HTTPS, random per preview, 12 h, extended) → `302` to `to`. Other requests without a valid cookie → `401` page "Open this preview from NextBoard". An iframe from the hub's origin counts as same-site (same host, different port), so the Lax cookie is sent; other sites framing the preview do not carry the cookie.
 - The preview origin never serves `/api`. The `/__nb/*` paths are reserved: `launch`, `bridge.js`, `log`.
 - The hub UI's CSP gets `frame-src` = `<request scheme>://<request hostname>:<each port in the range>` (computed per request; scheme from `X-Forwarded-Proto` of a loopback peer).
@@ -459,6 +460,8 @@ The tile's toolbar and menu have **Open in a real browser** (`realBrowser:true`)
 | GET | `/api/projects/{id}/diagrams` | — | `[{ "id","title","createdAt","agent" }]` |
 | GET | `/api/diagrams/{id}` | — | `{"id","diagram","style","createdAt"}` |
 
+**Made by the lead or an agent** (not only from the panel). The lead's `diagram` step (API-orchestration §3.6) starts the same run as the panel with `root: true` (or the part it names) and the hub lands the result on a board itself when it is done (at the step's `x y`, else right of the board's content), then tells the thread and focuses its first box. An agent's `board_diagram` tool (API-agents §21) takes the `nb.diagram/v1` object the agent wrote: the hub checks it with `ValidateDiagram` (an error comes back as text the agent can fix), keeps it as a record with `subject: "custom"`, `ask` = its title (one is required), `agent` = the console's handle, `state: "done"` and no job, and lands it next to the console's tile (an agent in the Code workbench: next to its editor card), on the first side where it covers nothing (right, below, left, above), else right of the board's content; with `x y`, there. Without the object, `ask`/`subject` make the hub draw it in a hidden run as the lead's step does, reading the console's part, and land it the same way; when that run fails or cannot land, the project's thread gets an `error` note naming the agent. A subject together with an ask keeps both in the runner's prompt ("…, in particular: <ask>"); custom takes the ask alone. **Limits on hidden runs** the lead and agents start (on the owner's account, in the queue the lead's own turns wait in): one per console at a time, and per project two at a time and ten an hour, the lead's and the agents' counted together; the panel's runs are not counted. A refusal says which limit and when to ask again; a run that could not start does not count. `x y` outside ±20000 are refused before a run starts, and a diagram that would cross the board's edge is moved in (this holds for `POST /api/diagrams/{id}/land` too). `board_diagram`'s arguments are capped at 256 KB. Either way the record is listed, exported (PNG, Excalidraw) and landed again like any other; the list shows the handle (`@Name`) as who drew it. The `diagram` event goes out when such a run starts (`state: "running"`) and when a record is done, so an open panel lists it without a reload. Hub landing uses the default look (curved arrows following the shapes' colour).
+
 **Landing on the board (web client):** its own layered layout (the same as the hub's, no library) → one ops request: `shape` nodes (`box`→sharp rect, `round`→round rect, `ellipse`, `diamond`) with `text`; `line` nodes with `arrowEnd:true` (`dashed` → `strokeStyle:"dashed"`) + a `text` node at the midpoint for the label; group zones = a `shape` rect with `strokeStyle:"dashed"` behind, when there are ≥ 2 groups; a `text` title on top. Every node gets `data.diagramId` + `data.diagramKey`. The result is loose shapes (no diagram editor). PNG (2×) and Excalidraw JSON exports are made from the JSON as generated. Starters without AI (Flow, Steps, Decision, Mind map) = `nb.diagram/v1` templates in the client.
 
 **Readable results.** Web (`web/src/studio/diagrams/layout.ts`) and hub (`internal/studio/layout.go`) use the same rules and numbers:
@@ -519,7 +522,7 @@ Extensions of the Phase 4 file API:
 
 ### 7.2 Code workbench
 
-The Code studio is a window-wide workbench over the board: activity bar, Explorer, Search, Source Control, Agents, Settings, editor groups (at most 3), bottom panel, status bar, Go to file, command palette. Behavior reference: the Files page of DevWorkspace Pro.
+The Code studio is a window-wide workbench over the board: activity bar, Explorer, Search, Source Control, Agents, Settings, editor groups (at most 4, two by two: §7.15), bottom panel, status bar, Go to file, command palette. Behavior reference: the Files page of DevWorkspace Pro.
 
 | Method | Path | Request | Response / error |
 |---|---|---|---|
@@ -640,7 +643,7 @@ Agent consoles and the orchestrator can be opened inside the editor card, withou
 
 - **Orchestrator view:** one column at most 800 px wide in the middle of the pane, so it stays readable in a wide tab and in the side bar. The header says how many consoles listen to this thread (for a card's thread, the agents inside an editor card wired to it count too); the thread choice only appears when the board has an orchestrator card. An empty thread offers three suggested commands, which follow the open file when there is one; a click only fills the command box, it does not send. Running consoles show as chips above the command box; a click inserts `@handle`.
 
-- **Where:** the right side bar (a button in the title bar, `Ctrl+Alt+B`, its width can be changed) or an editor tab (the agent icon in the tab strip, follows splits). A pane is only in one place: a button in the side bar moves it to a tab, the tab menu moves it back. Palette: *Agents: Open … in the Side Bar / in a New Tab*. The layout is kept per browser, like file tabs.
+- **Where:** the right side bar (a button in the title bar, `Ctrl+Alt+B`, its width can be changed) or an editor tab (the agent icon in the tab strip, follows splits). In the code view the side bar is *Lead | Agents* instead (§7.15). A pane is only in one place: a button in the side bar moves it to a tab, the tab menu moves it back. Palette: *Agents: Open … in the Side Bar / in a New Tab*. The layout is kept per browser, like file tabs.
 - **Console:** `POST /api/sessions` with `panel: true`, `card: "<editor node id>"` (the card the pane is opened in) and an agent from the project machine's catalog. `card` is kept in the session (`sessions.json`, so it survives a hub restart), is ignored without `panel`, and anything but a node id is `400`. An ordinary session without a board node: status, needs-you, live chips and the Claude IDE connection (`docs/API-agents.md` §24) still apply. "Show" on needs-you and `?focus=<id>` open the card, then bring up its pane (`agents/jump.ts`). An editor agent with no pane in this browser, for example one opened from another browser, is offered as *Show @name*.
 - **Closing:** a console's close button asks for confirmation, then deletes its session; its conversation stays saved by the CLI. Hiding the side bar stops nothing. Close Others, Close to the Right and Close All skip panes, as they skip pinned and locked tabs. A locked agent tab has a lock instead of the close button, and no close asks to stop it until it is unlocked (§7.2 *Tabs: pin and lock*).
 - **Orchestrator:** the project thread or the thread of an orchestrator card on the board, with the same `@mention` input and confirmations as the command bar. Files or selected text go along as the order's context, and their chips can be removed before sending. The thread choice is remembered per board in this browser, so it stays the same after leaving the board or a reload; if the card has been deleted, it goes back to the project thread.
@@ -653,12 +656,13 @@ Agent consoles and the orchestrator can be opened inside the editor card, withou
 
 ### 7.9 Pasting files and images
 
-Applies to consoles (tiles and the workbench's terminal panel), order inputs (orchestrator card, command bar, agent panel) and the editor. Plain text still works as before.
+Applies to consoles (tiles and the workbench's terminal panel), order inputs (orchestrator card, command bar, agent panel) and the editor. Plain text still works as before. A file dropped from the computer on any of these, or on a folder of the file tree, goes the same way as a pasted one (DESIGN §3.13); there is no other route.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
 | POST | `/api/sessions/{id}/attach?name=` | raw bytes, `Content-Encoding: gzip` allowed (max 20 MB) | `Stat` on the machine where the console runs |
 | POST | `/api/projects/{id}/attach?name=` | raw bytes, `Content-Encoding: gzip` allowed (max 20 MB) | `Stat` on This PC, where the agent runs |
+| GET | `/api/sessions/{id}/attach/{name}` | — | one file of the console's folder on This PC, for its chat (a NextCode message's pasted files), with the same rules as the project's below. `{name}` is the base name of the `path` the POST gave (`<data>/attachments/<sessionId>/<name>`), escaped as a path segment (it may hold letters of any script). A console on a server keeps its files there: nothing of them is served (`404`). |
 | GET | `/api/projects/{id}/attach/{name}` | — | that file's bytes, for the thread. `Content-Security-Policy: sandbox`; only names the hub can hand out, in that project's folder, without following symlinks out. The ordinary file API stays closed for the hub's data folder. |
 
 `400` empty file, `404` session/project does not exist, `413` more than 20 MB.
@@ -669,9 +673,23 @@ Applies to consoles (tiles and the workbench's terminal panel), order inputs (or
 - **What an order receives** (client): chips above the input (DESIGN §3.13). The hub has no attachment field: on send, the paths are appended to the end of the order text separated by spaces, because the path is what the agent reads. The thread recognizes these paths in the text (`…/attachments/project-<id>/<name>`, one whole word) and shows them as attachments; *Copy* still copies the original text. The delivery queue and plans show the text as it is.
 - **What a console receives** (client): paths are pasted through `term.paste` (bracketed paste when the program asks for it), then a space, one at a time with a 250 ms pause, because the CLI reads the image before showing it. Gemini uses `@path`; the others the path, quoted when needed.
 - **Ctrl+V in a console** (not macOS) is now a browser paste, because only the paste event shows the clipboard's content: a file → as above; text in an agent CLI → text (the CLI itself only sees This PC's clipboard, so until now it failed: "no image over SSH"); text in a shell, or an empty clipboard → still `^V`, because vim and readline use it. Pasting text in a shell is still Ctrl+Shift+V.
-- **Claude Code** on This PC runs with `--add-dir <data>/attachments`, so pasted files (and paths in orders) can be read without a permission dialog. Other CLIs do not get this flag; when their CLI asks, the permission goes through the console as usual.
+- **Claude Code** on This PC runs with `<data>/attachments` in `permissions.additionalDirectories` of its `--settings`, so pasted files (and paths in orders) can be read without a permission dialog. Not with `--add-dir`: since 2.1.32x Claude Code asks "Adding a new directory … Yes, add it" for it in every new session, a second dialog after the folder trust one (measured with 2.1.327; a folder from settings joins the workspace without asking). Other CLIs do not get this flag; when their CLI asks, the permission goes through the console as usual.
 - **Order input:** the path goes into the text at the caret position when the upload finishes, so it can be read and edited; Enter and Send wait for the upload to finish. The agent receives that path in the order and reads it itself.
-- **Which clipboard is a file:** text plus an image from a spreadsheet counts as text; a file plus its name from a file manager counts as a file; folders are refused with a message.
+- **Which clipboard is a file:**
+  - Text plus an image counts as text only when it is a document's text with a picture of it: cells (text with tabs, HTML with a table) or an office suite's HTML (Microsoft Office, LibreOffice).
+  - A picture with any other text beside it is the picture: a caption or a link, as Telegram for Mac copies a photo.
+  - A file plus its name from a file manager counts as a file.
+  - Files are read from the paste's items first and then from its files, because WebKit fills only one.
+  - Folders are refused with a message.
+  - In a message or order field, a paste that brings no text and no file says so, with the clipboard types the browser was given, instead of nothing happening.
+- **A picture for an agent** (a console, a NextCode message, an order) goes up as one the agents read (PNG, JPEG, GIF, WebP).
+  - A TIFF (what Safari gets from a Mac's clipboard), BMP or HEIC becomes a PNG.
+  - A picture over 20 MB becomes a JPEG: a browser turns a copied photo into a PNG many times its size (a 1.6 MB JPEG into a 9.7 MB PNG).
+  - What the browser cannot draw goes up as it is. Files pasted into the Code view's Explorer are never changed.
+- **A file the browser may not read:** a file pasted or dropped from another app is a file on disk, which the browser opens only while it uploads it. Telegram for Mac, for one, copies a photo as a file in its own folder, and the system may keep the browser out of that folder. When such an upload breaks off, the web reads a byte of the file. If that read fails, it says the browser could not read the file (`upload_unreadable`, with the browser's reason: `NotReadableError`, or `NotFoundError` for a file gone since), not "Cannot reach the hub". Saving the file first and pasting or dropping the saved one works.
+- **Behind a reverse proxy:** an upload goes as one request of up to 20 MB, so the proxy must allow it.
+  - nginx allows 1 MB unless `client_max_body_size` says more; `deploy/nginx.conf.example` sets 25m.
+  - A proxy that refuses answers 413 at once and cuts the upload off, which the browser reports as a network error. The web then names the limit and the line to add, not "Cannot reach the hub": `upload_cut` for a cut-off upload over 1 MB, `upload_too_large` for a 413 without the hub's JSON.
 
 **Explorer (Code workbench):** Ctrl+C, Ctrl+X, Ctrl+V and a context menu for files and folders, like VS Code. What is copied is kept per browser tab, so it can move between projects on the same machine (between machines is refused with a message); its path also goes onto the clipboard, so Ctrl+V in a console or an order gives the path. A paste goes into the selected folder or the folder of the selected file; a folder pasted into itself lands next to it; a cut into itself is refused; Esc cancels a cut. Ctrl+V also accepts files from the computer (`fs/write` raw bytes, `unique`; text gzipped by the browser when that makes it clearly smaller, images/video/archives as they are). Pasting a file while typing in the editor puts it next to that file and inserts its name; in Markdown it becomes `![name](name)` or `[name](name)`. A single click on a file (preview) no longer moves focus to the editor, so Ctrl+C after a click means the file, like VS Code; a double click and Enter still move.
 
@@ -761,6 +779,55 @@ A project that has `artisan` and a `composer.json` with `laravel/framework`, in 
 - **Log:** the newest `storage/logs/*.log` file, so daily logs are included. Each entry points to the first file inside the project that it names, not `vendor/` code.
 - **Artisan:** the buttons and the command field type `php artisan …` into a new terminal on the project's machine, without Enter. The hub accepts no free-form artisan commands from the client.
 - **Limits:** languages other than `en` are not read. Config values are not evaluated. Components in package namespaces and Livewire are not read. Warnings for names that do not exist are not built yet.
+
+### 7.15 Split grid, consoles and tools as tabs
+
+The editor core of the code view (`/p/<project>/code`), most of it in editor cards too. Code: `web/src/studio/code/grid.ts`, `workspace.ts`, `EditorArea.tsx`, `BottomPanel.tsx`, `AgentPanes.tsx`, `persist.ts`, `toolKinds.ts`.
+
+**Split grid** (both views). Up to four editor groups, at most two across and two down, as a tree of splits (`grid.ts`: a `row` split puts its two sides next to each other, a `col` split stacks them, `at` is the first side's share).
+- *Split Right* and *Split Down* are in a tab's menu and in the split button's menu of each tab strip; `Ctrl+\` splits right and `Ctrl+K Ctrl+\` splits down, as in VS Code (the palette: *View: Split Editor*, *View: Split Editor Down*). A file opens again in the new group; a console, a tool, a commit or a view has one place and moves there, unless it is its group's only tab. When the grid is full that way, the group already on that side takes it; with none, a toast says the grid is full.
+- Dragging a tab over a group shows where it lands: within a quarter of an edge, the half that edge's split will take ("Drop to split right"), elsewhere the whole group ("Drop to move here"). A file dragged from the Explorer works the same way and opens there. An edge that cannot split (the grid is full that way) takes the tab into the group instead. A group's only tab dragged to its own group does nothing.
+- The 1 px sashes between groups are dragged (10–90 % for each side); a double click evens a split out. A group with no tab left goes, and its neighbour takes its place.
+- Groups are numbered in reading order (left to right, then down). Under 640 px (a narrow card) and on a phone in either orientation, only the active group shows, on the whole area, and dragging a tab only moves it. A tab strip scrolls its active tab into view (within the strip, never the page), also when it shows again after being hidden (a phone's Editor after Files).
+- **Saved** 400 ms after a change, and at once when the page is hidden or left (`pagehide`, `visibilitychange`), so a reload right after a split keeps it. `wb.<viewKey>` gains `grid: {"v": 2, "root": …}`, its leaves the indices of the saved `groups`. A state without it is from the row of before (at most three groups) and opens on the grid: the first two side by side, a third under the second. A layout that does not match its groups (edited by hand, a group without tabs) is read the same way; groups without tabs are dropped and their place goes to their neighbour. `MAX_GROUPS` is 4.
+
+**Terminals in the editor area** (both views). A terminal can be an editor tab (`Tab.pane` = its session id, as an agent's pane), and its shell keeps running as it moves.
+- The panel's *New terminal* starts one in the panel with one click, as before; the menu beside it has *New Terminal*, *New Terminal in Editor Area* and *Move Terminal to Editor Area* for the one shown (a Root card's *New terminal* is that menu, with the root or a part for each). The panel starts a terminal by itself only while the view has never had one (`hadTerminal`, saved), so one moved out does not come back as a new shell when the panel shows again. A terminal row of the panel has a move button and a right-click menu (*Move Terminal to Editor Area*, *Kill Terminal*).
+- On the tab: *Move to Panel* (it becomes the panel's active terminal), *Split Right* / *Split Down*, pin and lock, *Kill Terminal*. Closing the tab asks first, as VS Code does for a terminal in the editor area, then kills the session; a locked one stays.
+- Workspace: `ws.movePanelTerminalToEditor(id, {group?})`, `ws.movePaneToPanel(id)`.
+
+**Agents as tabs** (code view). The right side bar of the code view has two tabs, Lead first:
+- **Lead** (`LeadPane`): the project's main thread (the command bar's, `threadId` = the project id), its chats switcher and *New chat*, and the Quick actions button in its composer (`orch/QuickActions.tsx`, the command bar's own, moved out of `CommandBar.tsx`): *New agent* (a tab), *Chats*, *Memory*, *Loops*, *Mission Map* (tool tabs), *Pause all*, *Resume all*, *Kill all* (two clicks, then a confirmation). What only a drawn board has (layouts, arrange, groups) is left out.
+- **Agents** (`AgentsList`): the project's agent consoles on every board, by board, each with its agent, its part (or Root) in a project of several parts, its state, and *Open as tab*; then the agents opened in this editor, and *New agent*. *Open as tab* is `ws.openPane(id)`: the same console, one more view of it, not a copy. An asleep one is woken at once (`POST /api/sessions/{id}/wake`, and its terminal connecting wakes it anyway). Its row then says *Showing* (or *Show* when its tab is behind another). Closing the tab only closes this view: no "Stop …?", the console stays on its board. The tab is marked (`board: true`, saved), so this holds before the browser knows the session again after a reload; a console the browser does not know is never offered to stop, whatever its tab. On a phone, which has no side bar, *Show* opens a tab. A console in two places sizes its terminal to the last view that resized it.
+- A pane put in the side bar (an agent's menu, *Show* from a needs-you) appears after *Lead | Agents* as a tab of its own. Which tab shows is kept (`rightTab`). An editor card keeps today's side bar.
+- Workspace: `ws.openPane(id, {group?})` focuses the console's tab, else opens one in that group (the active one) and takes it out of the side bar and the panel.
+
+**Tool tabs: the model** (code view). `Tab.tool = {kind, arg?}`, `kind` one of `chats memory documents diagrams markdown skills vault browser loops mission` (`toolKinds.ts`). `ws.openTool(kind, arg?)` focuses the open tab of that kind (a browser: with that address), else opens one in the active group; never a preview. `ws.setToolArg(tabId, arg)` keeps a browser's new address with its tab, whose id stays. Tool tabs split, move, pin and lock as other tabs, close with the bulk closes, and are saved with their kind and argument (`{"path":"","preview":false,"tool":{…}}`; an unknown kind is dropped on reading). The tab title and icon come from `toolMeta` (`toolsList.ts`), what it shows from `ToolTab.tsx`. A group keeps its last three shown tool tabs of Chats, Memory, the studios and Browser mounted (hidden while another tab shows), so switching tabs keeps a draft, a filter or a browser's page; Mission Map and Loops (live views that poll the hub) and the Vault (its state is the store's) are made again when they show. A tool tab moved to another group starts again there. After a reload, a group whose saved active tab is missing shows the tab of that tool and address, else its first.
+
+Tested in `studio/code/grid.test.ts`, `editorGrid.test.ts`, `persist.test.ts` and `e2e/editor-grid.spec.ts`.
+
+### 7.16 Tool tabs: what each shows
+
+The code view's activity bar adds, after Ask, *Chats, Memory, Studios* (a menu of Documents, Diagrams, Markdown, Skills), *Vault, Browser, Loops* and *Mission Map* (`CODE_VIEW_TOOLS` in `web/src/studio/code/toolsList.ts`). A phone has them in the Files view's *⋯ Tools* menu, and the palette has *View: Open …* for each. Each opens as an editor tab (§7.15); opening one that is open focuses it.
+
+`ToolTab.tsx` shows today's panels and studios in the tab, on the board the code view is bound to (`toolEnv.ts`: its controller and UI store, no canvas drawn). A tool loads when its tab first shows, and one that fails says so in its own tab. A group keeps a few tool tabs alive behind the one it shows (§7.15); out of sight (there, or behind a phone's other views) a tool polls nothing: Mission Map and Loops pause with their state kept (React's `Activity`), a browser stops trying a dev server that is not up yet and drops the real browser's viewer, and keeps its page loaded. The tab's × closes it: a panel's own close button is hidden and Escape belongs to the editor. A dialog-shaped tool (Mission Map, the studios) renders in place through `ModalInline` (`components/Modal.tsx`); the dialogs it opens are real ones. The layout follows the tab's width (a container query), so a tab in a split group is narrow too.
+
+| Tool | Shows | Differs from the board |
+|---|---|---|
+| Chats | The Chats panel: the agents' chats and the lead's | *Resume* puts the console on the bound board and opens it as a tab. A lead chat shows in the Lead side bar (a phone has none: the lead's pane opens as a tab). An orchestrator card's shows in the lead's pane, on that card, an open pane included (`pickOrchestratorThread`, `AgentPanes.tsx`); a card that is not on the bound board says so. |
+| Memory | The Memory panel | No *Add memory tile*. |
+| Documents | The Documents studio | No *Add to board*. |
+| Diagrams | The Diagrams panel | A diagram still lands on the bound board as shapes, as starters do; a note above says so and links to the board. Its *Drawing* card and its landing are the page's (`tools/DiagramLander.tsx`), so a run that ends with the tab closed lands too. |
+| Markdown | The Markdown studio, on the active file's part | No *Add to board*. |
+| Skills | The Skills manager | — |
+| Vault | The hub's one vault, as the Credentials card and the header's window show it, with its own head: *Unlocked* or *Locked*, *New item*, lock, the vault's menu | Closing the tab does not lock it; the lock button and the vault's timer do. |
+| Browser | An address bar over the page: a localhost dev server or a site through the hub's preview proxy (§4, §4.9), else the real browser of This PC (`docs/API-gui.md` §8) in the tab | `arg` is the page's address and follows its navigation (`ws.setToolArg`); one tab per address. The editor's `openWeb(url, machine)` (the Ports panel) opens one, the machine kept in the argument (`browserArg`: `@<machine> <url>`). Otherwise localhost is the active file's part's machine, or the one picked in the bar when the parts are on several. No device frames, zoom or console-log card. |
+| Loops | The Loops panel | — |
+| Mission Map | The bound board's directors, groups and consoles | *Open as tab* (and a double click on a console) opens its console as a tab of the editor instead of showing it on the board. |
+
+The tabs are shared with the project's Root editor cards (§7.15), and a tool tab works there the same, on the card's board: a diagram lands in view, and a lead chat opens the command bar.
+
+Tested in `studio/code/toolsList.test.ts` and `e2e/tool-tabs.spec.ts`.
 
 ## 8. Markdown studio and link graph (E5)
 
@@ -854,6 +921,8 @@ For SSH machines, every write/delete that touches `<cfg>` must carry `"confirm":
   "facts": [{ "label": "Total tokens", "value": "12.3M" }],
   "raw": ["…screen lines…"], "parsed": true, "error": "" }
 ```
+
+The pill shows the **current session's** window: `session` for Claude, `5h` for Codex, else a window labelled session or 5 hours, else the first that is not a week's. It shows that window's percentage and reset. It is not the busiest window: a week's window, or a 24 h line of 96 %, took the pill over that way. The popover lists every window.
 
 Check procedure (job `usage`):
 

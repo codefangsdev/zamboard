@@ -3,15 +3,20 @@
 // right-click menu (a long press on a touch screen) does all of that too. Phones get one
 // switcher for the project and its workspaces instead (PhoneSwitcher).
 
+import { useLayout } from '../lib/layout';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { api, errorMessage } from '../api';
-import { groupChain, groupTree, useCollapsedGroups, useMenuSort, type GroupNode } from '../home/groups';
+import { BadgeMark, badgeSections } from '../home/badges';
+import { groupChain, groupTree, sortProjects, useCollapsedGroups, useMenuBy, useMenuSort, type GroupNode } from '../home/groups';
 import { projectParts } from '../lib/parts';
 import { renameTo, useRenameDraft } from '../lib/renameDraft';
 import { boardPath, navigate } from '../lib/router';
+import { openBoard, openCode, openProject } from '../home/OpenChoice';
+import { ProjectIcon } from '../home/ProjectArt';
 import type { CloseAllPreview, Project, Workspace } from '../lib/types';
 import { isActive } from '../agents/state';
-import { store, useMachines, useProjectGroups, useProjects, useSessions } from '../store';
+import { store, useMachines, useProjectBadges, useProjectGroups, useProjects } from '../store';
+import { useSessionsValue } from '../orch/hooks';
 import { Button } from './Button';
 import { ConfirmDialog } from './ConfirmDialog';
 import { TextField } from './form';
@@ -102,6 +107,13 @@ function CloseAllBoards({ project, onClose }: { project: Project; onClose: () =>
   );
 }
 
+/**
+ * Where a project picked in the switcher opens: "ask" (the board header) goes the way the hub's
+ * setting says, or asks (home/OpenChoice.tsx); "code" (the Code view's top bar) opens its Code
+ * view; "board" (an editor card on a board) its board (DESIGN.md §3.19).
+ */
+export type SwitchTarget = 'ask' | 'board' | 'code';
+
 /** The projects by group, each group open or closed; those with no group under All projects. */
 function SwitchMenu({
   x,
@@ -110,22 +122,34 @@ function SwitchMenu({
   onClose,
   onCloseAll,
   first = [],
+  target = 'ask',
 }: {
   x: number;
   y: number;
   project: Project;
   onClose: () => void;
-  onCloseAll: () => void;
+  onCloseAll?: () => void;
   /** Rows before the projects: the phone switcher's workspaces. */
   first?: MenuEntry[];
+  target?: SwitchTarget;
 }) {
   const projects = useProjects();
   const machines = useMachines();
   const groups = useProjectGroups();
+  const { layout } = useLayout();
   // the current project is always in sight when the menu opens
   const [collapsed, toggle] = useCollapsedGroups(groupChain(groups, project.groupId).map((g) => g.id));
   const [sort, chooseSort] = useMenuSort();
-  const { roots, loose } = useMemo(() => groupTree(groups, projects, sort), [groups, projects, sort]);
+  const [chosenBy, chooseBy] = useMenuBy();
+  const badges = useProjectBadges();
+  const badgeById = useMemo(() => new Map(badges.map((b) => [b.id, b])), [badges]);
+  // with no badge left, sorting or arranging by badge falls back to what it would be without
+  const by = badges.length ? chosenBy : 'group';
+  const projectSort = sort.projects === 'badge' && (!badges.length || by === 'badge') ? 'name' : sort.projects;
+  const { roots, loose } = useMemo(
+    () => groupTree(groups, projects, { ...sort, projects: projectSort, badgeName: (p) => (p.badgeId ? badgeById.get(p.badgeId)?.name : undefined) }),
+    [groups, projects, sort, projectSort, badgeById],
+  );
   const machineName = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
 
   const projectRow = (p: Project, indent: number): MenuEntry => {
@@ -133,12 +157,14 @@ function SwitchMenu({
     return {
       label: p.name,
       icon: 'folder',
+      after: p.badgeId && badgeById.get(p.badgeId) ? <BadgeMark badge={badgeById.get(p.badgeId)!} /> : undefined,
       // a project on several machines: its first, and how many more
       meta: machineName(p.machineId) + (parts.length > 1 ? ` +${parts.length - 1}` : ''),
       indent,
       title: parts.length > 1 ? `${p.name}\n${parts.map((pt) => `${pt.name}: ${machineName(pt.machineId)} · ${pt.path}`).join('\n')}` : `${p.name}\n${machineName(p.machineId)} · ${p.path}`,
       checked: p.id === project.id ? true : undefined,
-      onSelect: () => navigate(boardPath(p.id)),
+      // the project shown now stays in the view it is shown in
+      onSelect: () => (target === 'code' ? openCode(p) : target === 'board' || p.id === project.id ? openBoard(p) : openProject(p)),
     };
   };
   const groupRows = (n: GroupNode): MenuEntry[] => {
@@ -160,31 +186,104 @@ function SwitchMenu({
   const sortRow = (k: 'groups' | 'projects', label: string, recent: string): MenuEntry => ({
     type: 'choice',
     label,
-    value: sort[k],
+    value: k === 'projects' ? projectSort : sort[k],
     options: [
       { value: 'name', label: 'Name', title: 'A to Z' },
       { value: 'recent', label: 'Recent', title: recent },
+      ...(k === 'projects' && badges.length && by === 'group' ? [{ value: 'badge', label: 'Badge', title: 'By badge, A to Z; those without one last' }] : []),
     ],
-    onSelect: (v) => chooseSort(k, v === 'recent' ? 'recent' : 'name'),
+    onSelect: (v) => chooseSort(k, v === 'recent' || v === 'badge' ? v : 'name'),
   });
 
-  const items: MenuEntry[] = [
-    ...first,
-    { label: 'Home', icon: 'home', onSelect: () => navigate('/') },
-    'sep',
-    ...roots.flatMap(groupRows),
-    ...(loose.length ? [{ type: 'heading', label: 'All projects' } as const, ...loose.map((p) => projectRow(p, 0))] : []),
-    'sep',
-    ...(roots.length ? [sortRow('groups', 'Sort groups', 'The group with the project opened last first')] : []),
+  // by badge: a section per badge, A to Z, then the projects without one
+  const badgeTree = (): MenuEntry[] =>
+    badgeSections(sortProjects(projects, projectSort), badges).flatMap((sec) => [
+      sec.badge ? ({ type: 'heading', label: `${sec.badge.name} · ${sec.projects.length}`, node: <BadgeMark badge={sec.badge} /> } as const) : ({ type: 'heading', label: 'No badge' } as const),
+      ...sec.projects.map((p) => projectRow(p, 0)),
+    ]);
+  const tree: MenuEntry[] =
+    by === 'badge'
+      ? badgeTree()
+      : [...roots.flatMap(groupRows), ...(loose.length ? [{ type: 'heading', label: 'All projects' } as const, ...loose.map((p) => projectRow(p, 0))] : [])];
+  const byRow: MenuEntry = {
+    type: 'choice',
+    label: 'Group by',
+    value: by,
+    options: [
+      { value: 'group', label: 'Group', title: 'By your groups' },
+      { value: 'badge', label: 'Badge', title: 'By badge; those without one last' },
+    ],
+    onSelect: (v) => chooseBy(v === 'badge' ? 'badge' : 'group'),
+  };
+  const sorts: MenuEntry[] = [
+    ...(badges.length ? [byRow] : []),
+    ...(roots.length && by === 'group' ? [sortRow('groups', 'Sort groups', 'The group with the project opened last first')] : []),
     ...(projects.length > 1 ? [sortRow('projects', 'Sort projects', 'The project opened last first')] : []),
-    ...(roots.length || projects.length > 1 ? (['sep'] as const) : []),
-    { label: 'Add project…', icon: 'plus', onSelect: () => navigate('/?add=1') },
-    { label: 'Settings', icon: 'sliders', onSelect: () => navigate('/settings') },
-    'sep',
-    { label: 'Close all boards…', icon: 'close', danger: true, onSelect: onCloseAll },
   ];
 
-  return <ContextMenu x={x} y={y} label="Switch project" items={items} onClose={onClose} anchored className="project-switch-menu" />;
+  // in an editor (the Code view, an editor card): which view a pick opens, and the other view of this project
+  const items: MenuEntry[] =
+    target === 'ask'
+      ? [
+          ...first,
+          { label: 'Home', icon: 'home', onSelect: () => navigate('/') },
+          'sep',
+          ...tree,
+          'sep',
+          ...sorts,
+          ...(sorts.length ? (['sep'] as const) : []),
+          { label: 'Add project…', icon: 'plus', onSelect: () => navigate('/?add=1') },
+          { label: 'Settings', icon: 'sliders', onSelect: () => navigate('/settings') },
+          ...(onCloseAll ? (['sep', { label: 'Close all boards…', icon: 'close', danger: true, onSelect: onCloseAll }] as MenuEntry[]) : []),
+        ]
+      : [
+          { type: 'heading', label: target === 'code' ? 'Switch project · opens in Code view' : 'Switch project · opens its board' },
+          ...tree,
+          'sep',
+          target === 'code'
+            ? { label: `Open ${project.name} in Board view`, icon: 'grid', onSelect: () => openBoard(project) }
+            : { label: `Open ${project.name} in Code view`, icon: 'code', onSelect: () => openCode(project) },
+          { label: 'All projects (Home)', icon: 'home', onSelect: () => navigate('/') },
+          ...(sorts.length ? (['sep', ...sorts] as MenuEntry[]) : []),
+        ];
+
+  // a tablet: a sheet nearly the size of the screen, the same margin on every side
+  return <ContextMenu x={x} y={y} label="Switch project" items={items} onClose={onClose} anchored sheet={layout === 'tablet'} className="project-switch-menu" />;
+}
+
+/**
+ * The project switcher of the Code view's top bar (DESIGN.md §3.19; target "code"). The same menu
+ * as the board header's, without the board's own rows. label: what the button shows, the
+ * project's name by default. An editor card on a board has none: its title only says the project.
+ */
+export function EditorProjectSwitch({ project, target, label, className }: { project: Project; target: 'board' | 'code'; label?: ReactNode; className?: string }) {
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const ref = useRef<HTMLButtonElement>(null);
+  const parts = projectParts(project);
+  return (
+    <>
+      <button
+        ref={ref}
+        type="button"
+        // in a card on a board, not the header's .project-switch: that one stays the page's switcher
+        className={`${target === 'code' ? 'project-switch' : ''} editor-switch ${className ?? ''}`}
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        aria-label={`Project ${project.name}. Switch project`}
+        title={parts.length > 1 ? `${project.name} — ${parts.map((pt) => pt.name).join(', ')}` : `${project.name} — ${project.path}`}
+        onClick={() => {
+          const r = ref.current!.getBoundingClientRect();
+          setMenu(menu ? null : { x: r.left, y: r.bottom + 6 });
+        }}
+      >
+        <ProjectIcon project={project} className="editor-switch-icon" />
+        <span className="truncate">{label ?? project.name}</span>
+        {parts.length > 1 && target === 'code' && <span className="editor-switch-meta">· {parts.length} parts</span>}
+        <Icon name="chevronDown" className="chev" />
+      </button>
+      {menu && <SwitchMenu x={menu.x} y={menu.y} project={project} target={target} onClose={() => setMenu(null)} />}
+    </>
+  );
 }
 
 export function ProjectSwitcher({ project }: { project: Project }) {
@@ -206,8 +305,9 @@ export function ProjectSwitcher({ project }: { project: Project }) {
           setMenu(menu ? null : { x: r.left, y: r.bottom + 6 });
         }}
       >
-        <Icon name="folder" />
+        <ProjectIcon project={project} className="editor-switch-icon" />
         <span className="truncate">{project.name}</span>
+        {(project.parts?.length ?? 0) > 1 && <span className="editor-switch-meta">· {project.parts!.length} parts</span>}
         <Icon name="chevronDown" className="chev" />
       </button>
       {menu && <SwitchMenu x={menu.x} y={menu.y} project={project} onClose={() => setMenu(null)} onCloseAll={() => setClosingAll(true)} />}
@@ -219,12 +319,25 @@ export function ProjectSwitcher({ project }: { project: Project }) {
 /** What every workspace control does: add, rename, move, close (with its confirmation). */
 function useWorkspaceActions(project: Project, activeId?: string) {
   const workspaces = project.workspaces ?? [];
-  const sessions = useSessions();
+  // [terminals, working] per workspace as one string, so that a busy agent's session events
+  // re-render the bar only when a count changes
+  const countsKey = useSessionsValue((all) => {
+    const counts: Record<string, [number, number]> = {};
+    for (const w of workspaces) counts[w.id] = [0, 0];
+    for (const s of Object.values(all)) {
+      const c = s.workspaceId && Object.hasOwn(counts, s.workspaceId) ? counts[s.workspaceId] : undefined;
+      if (!c) continue;
+      c[0]++;
+      if (isActive(s)) c[1]++;
+    }
+    return JSON.stringify(counts);
+  });
+  const counts = useMemo(() => JSON.parse(countsKey) as Record<string, [number, number] | undefined>, [countsKey]);
   const [closing, setClosing] = useState<Workspace | null>(null);
   const [adding, setAdding] = useState(false);
 
-  const terminalsIn = (w: Workspace) => Math.max(w.sessionCount ?? 0, sessions.filter((s) => s.workspaceId === w.id).length);
-  const workingIn = (w: Workspace) => sessions.filter((s) => s.workspaceId === w.id && isActive(s)).length;
+  const terminalsIn = (w: Workspace) => Math.max(w.sessionCount ?? 0, counts[w.id]?.[0] ?? 0);
+  const workingIn = (w: Workspace) => counts[w.id]?.[1] ?? 0;
 
   const add = async () => {
     if (adding) return;

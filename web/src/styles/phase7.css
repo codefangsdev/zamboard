@@ -86,7 +86,7 @@
   border-radius: var(--r-lg);
   border: var(--hairline) solid var(--tile-border);
   background: var(--tile-bg);
-  box-shadow: var(--e-2), var(--glass-highlight);
+  box-shadow: var(--tile-shadow), var(--glass-highlight);
 }
 .tile-web.selected,
 .tile-weblog.selected,
@@ -696,18 +696,6 @@
   .side-panel.diagrams-panel {
     max-height: calc(100dvh - var(--shell-top) - var(--h-cmdbar) - var(--s-6));
   }
-}
-.git-repo-picker {
-  width: 100%;
-  min-width: 0;
-}
-.git-repo-row {
-  margin-bottom: var(--s-3);
-}
-.wb-repo-picker {
-  flex: 0 0 auto;
-  width: auto;
-  margin: 0 var(--s-3) var(--s-2);
 }
 .git-sync {
   display: flex;

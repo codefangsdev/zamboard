@@ -11,6 +11,7 @@ import { toast } from '../components/Toast';
 import { errorMessage } from '../api';
 import { copyText } from '../lib/clipboard';
 import { applyMods, keySequence, liveConsole, toggleMod, useMods, type KeyName } from './consoleKeys';
+import { useIsNextCode } from '../nextcode/detect';
 
 const keep = (e: SyntheticEvent) => e.preventDefault();
 
@@ -24,7 +25,8 @@ export function Key({ label, icon, name, pressed, onPress }: { label?: ReactNode
 
 const MAX_LINES = 2000;
 
-function CopyText({ sessionId, name, onClose }: { sessionId: string; name: string; onClose: () => void }) {
+/** The console's text to select with a finger or copy whole: touch screens cannot select in xterm. */
+export function CopyText({ sessionId, name, onClose }: { sessionId: string; name: string; onClose: () => void }) {
   const [text] = useState(() => liveConsole(sessionId)?.text(MAX_LINES) ?? '');
   const pre = useRef<HTMLPreElement>(null);
   // the end is what was just said
@@ -64,6 +66,13 @@ function CopyText({ sessionId, name, onClose }: { sessionId: string; name: strin
 }
 
 export function KeyBar({ sessionId, name }: { sessionId: string; name: string }) {
+  // a NextCode console has no terminal to send keys to: its chat has its own composer
+  const nextcode = useIsNextCode(sessionId);
+  if (nextcode) return null;
+  return <ConsoleKeyBar sessionId={sessionId} name={name} />;
+}
+
+function ConsoleKeyBar({ sessionId, name }: { sessionId: string; name: string }) {
   const mods = useMods();
   const [copying, setCopying] = useState(false);
   const file = useRef<HTMLInputElement>(null);

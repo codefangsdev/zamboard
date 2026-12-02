@@ -37,8 +37,12 @@ export const KNOWN_KINDS = [
   'app',
   // docs/API-uptime.md
   'uptime',
+  // docs/API.md, Host resources: This PC's CPU, memory, GPUs and temperatures
+  'resources',
   // docs/API-vault.md
   'credentials',
+  // docs/API-db.md: the project's database browser, or one connection of it
+  'database',
 ] as const;
 export type Kind = (typeof KNOWN_KINDS)[number];
 
@@ -212,9 +216,22 @@ export function readUptime(n: BoardNode): { title: string } {
   return { title: str(n.data.title, 'Uptime') };
 }
 
+/** Only a title: what the card shows is the hub's computer, the same on every such card. */
+export function readResources(n: BoardNode): { title: string } {
+  return { title: str(n.data.title, 'This PC') };
+}
+
 /** Only a title: what the card shows is in the vault, never on the board. */
 export function readCredentials(n: BoardNode): { title: string } {
   return { title: str(n.data.title, 'Credentials') };
+}
+
+/**
+ * A title; the connection the card shows (its id: the hub's, never its credentials) and what of it
+ * is open there, as a database tab's argument (db/tabs.ts).
+ */
+export function readDatabase(n: BoardNode): { title: string; connectionId: string; object: string } {
+  return { title: str(n.data.title, 'Database'), connectionId: str(n.data.connectionId), object: str(n.data.object) };
 }
 
 export function readCalendar(n: BoardNode): CalendarData {
@@ -438,6 +455,7 @@ export const DEFAULT_SIZE: Record<string, { w: number; h: number }> = {
   orchestrator: { w: 380, h: 460 },
   planboard: { w: 480, h: 560 },
   browsertest: { w: 960, h: 640 },
+  mission: { w: 440, h: 600 },
   memory: { w: 320, h: 300 },
   web: { w: 960, h: 640 },
   weblog: { w: 460, h: 380 },
@@ -447,7 +465,9 @@ export const DEFAULT_SIZE: Record<string, { w: number; h: number }> = {
   document: { w: 560, h: 640 },
   app: { w: 1200, h: 800 },
   uptime: { w: 1000, h: 640 },
+  resources: { w: 520, h: 640 },
   credentials: { w: 960, h: 640 },
+  database: { w: 1180, h: 720 },
 };
 
 export function randomSeed(): number {
@@ -507,8 +527,12 @@ export function nodeLabel(n: BoardNode, project?: Project): string {
       return str(n.data.title, 'Calendar');
     case 'uptime':
       return str(n.data.title, 'Uptime');
+    case 'resources':
+      return str(n.data.title, 'This PC');
     case 'credentials':
       return str(n.data.title, 'Credentials');
+    case 'database':
+      return str(n.data.title, 'Database');
     case 'shape':
       return ({ rect: 'Rectangle', ellipse: 'Ellipse', diamond: 'Diamond' } as Record<string, string>)[str(n.data.shape)] ?? 'Shape';
     case 'line':
@@ -564,7 +588,7 @@ export function readGroup(n: BoardNode): GroupData {
 }
 
 export function readOrchestrator(n: BoardNode): OrchestratorData {
-  return { title: str(n.data.title, 'Orchestrator'), personality: str(n.data.personality) };
+  return { title: str(n.data.title, 'Orchestrator'), personality: str(n.data.personality), ...(n.data.view === 'mission' ? { view: 'mission' as const } : {}) };
 }
 
 export function readMemoryNode(n: BoardNode): MemoryNodeData {

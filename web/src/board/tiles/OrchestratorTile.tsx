@@ -4,6 +4,7 @@
 // input; Connect mode or a dragged wire adds consoles. The team is a row of chips so the
 // thread keeps the room; the full list with its row actions opens on demand.
 
+import { CanvasOnly } from './host';
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { agentById } from '../../agents/catalog';
@@ -24,12 +25,15 @@ import { useSessionList } from '../../orch/hooks';
 import { localMentions, mentionToken } from '../../orch/mentions';
 import { AttachChips, useAttachments } from '../../orch/Attachments';
 import { MentionInput } from '../../orch/MentionInput';
+import { useFileDrop } from '../../lib/fileDrop';
 import { orchApi } from '../../orch/api';
 import { replyDraftOf, replyText, useLeadName, useTalkFirst, messageAuthor, messageText, type ReplyDraft } from '../../orch/lead';
 import { AgentChip, GENERAL_IDEAS, LeadAvatar, LeadProfileDialog, OrderWelcome, ReplyChip } from '../../orch/OrderBits';
 import { copyText } from '../../lib/clipboard';
-import { orchStore, useThread } from '../../orch/store';
+import { orchStore, useActiveMission, useThread } from '../../orch/store';
+import { missionChip, missionStateLabel, missionTone } from '../../orch/mission';
 import { ThreadList, type ThreadActions } from '../../orch/ThreadView';
+import { LeadChatSwitcher, newLeadChat, NewChatButton } from '../../chats/LeadChatSwitcher';
 import { restartConsole } from '../../agents/actions';
 import type { FlowNode } from '../flow';
 import { cardLabel } from '../editorCards';
@@ -37,6 +41,7 @@ import { directedTerminals, editorAgents, TASK_BOARDS } from '../groups';
 import { readChecklist, readGroup, readKanban, readOrchestrator } from '../kinds';
 import { useBoardEnv, useUi } from '../ui';
 import { InlineTitle, TileFrame, TileHead } from './common';
+import { MissionTile } from './MissionTile';
 
 /** The states worth counting in the header, the ones that want attention first. */
 const STATE_ORDER = ['needsYou', 'error', 'working', 'paused', 'starting', 'ready'];
@@ -51,12 +56,18 @@ function pauseControl(list: Session[]) {
   return { running, resume: running.length > 0 && running.every((s) => s.paused) };
 }
 
-function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
+/** An orchestrator card, or the same card shown as a mission tile (data.view "mission"). */
+function OrchestratorTileImpl(props: NodeProps<FlowNode>) {
+  return props.data.node.data.view === 'mission' ? <MissionTile {...props} /> : <LeadCard {...props} />;
+}
+
+function LeadCard({ id, data, selected }: NodeProps<FlowNode>) {
   const { ctl, ui, project } = useBoardEnv();
   const d = readOrchestrator(data.node);
   const doc = useSyncExternalStore(ctl.sync.subscribe, ctl.sync.getState);
   const connecting = useUi((s) => s.connectFrom === id);
   const thread = useThread(id);
+  const mission = useActiveMission(id);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const att = useAttachments(project.id);
@@ -68,6 +79,11 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
   const [profile, setProfile] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // files dropped on the card's body or its box are attached, as pasted ones are
+  const dropRef = useFileDrop<HTMLDivElement>((files) => {
+    att.add(files);
+    inputRef.current?.focus();
+  }, 'Drop to attach');
   const name = useLeadName(d.title);
   const hubName = useLeadName();
   const talkFirst = useTalkFirst();
@@ -207,6 +223,7 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
     { label: 'New task board', icon: 'kanban', onSelect: () => addTaskBoard() },
     { label: 'Spawn agents for this card…', icon: 'plus', onSelect: () => ui.set({ composer: { slots: 2, group: false, orchestratorId: id } }) },
     { label: 'Lead profile…', icon: 'user', onSelect: () => setProfile(true) },
+    { label: 'Show as mission tile', icon: 'flag', title: 'Write, follow and run again this card’s missions', onSelect: () => void ctl.updateData(id, { view: 'mission' }) },
     {
       label: 'Copy thread',
       icon: 'copy',
@@ -215,6 +232,7 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
         void copyText(thread.messages.map((m) => `${messageAuthor(m, name)}: ${messageText(m)}`).join('\n\n')).then((ok) => (ok ? toast.success('Thread copied.') : toast.error('Could not copy the thread.'))),
     },
     { label: 'Clear thread', icon: 'broom', disabled: !thread.messages.length, onSelect: () => void orchApi.clearThread(id).catch((err) => toast.error(orchError(err))) },
+    { label: 'New chat', icon: 'plus', title: 'This chat is kept and can be resumed from the chat list', onSelect: () => void newLeadChat(id, name) },
   ];
 
   const agentItems = (s: Session, nodeId: string, wiredDirect: boolean): MenuEntry[] => [
@@ -275,8 +293,10 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
 
   return (
     <TileFrame id={id} kind="orchestrator" selected={!!selected} label={`Lead agent ${name}`} minW={320} minH={300} className={connecting ? 'is-connecting' : ''}>
-      <Handle type="target" position={Position.Left} id="in" className="nb-handle nb-handle-in" isConnectable={false} />
-      <Handle type="source" position={Position.Right} id="out" className="nb-handle nb-handle-out nb-handle-wire" title="Drag to a console, a group or an editor card to wire it" />
+      <CanvasOnly>
+        <Handle type="target" position={Position.Left} id="in" className="nb-handle nb-handle-in" isConnectable={false} />
+        <Handle type="source" position={Position.Right} id="out" className="nb-handle nb-handle-out nb-handle-wire" title="Drag to a console, a group or an editor card to wire it" />
+      </CanvasOnly>
       <TileHead
         id={id}
         icon={<LeadAvatar name={name} />}
@@ -289,6 +309,11 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
         actions={
           <>
             <Button size="sm" variant="ghost" icon="workflow" className="nodrag" title="Open Plan Board beside this orchestrator" onClick={() => openPlanBoard()}>Plan Board</Button>
+            {mission && (
+              <span className={`mission-chip tone-${missionTone(mission.state)}`} title={`Mission · ${missionStateLabel(mission.state)}: ${mission.goal}`}>
+                {missionChip(mission)}
+              </span>
+            )}
             {team.running.length > 0 &&
               (team.resume ? (
                 <Button size="sm" variant="ghost" iconOnly icon="play" className="nodrag" aria-label="Resume all" title={`Resume all ${team.running.length}`} onClick={() => void resumeSessions(team.running)} />
@@ -314,7 +339,7 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
         menuLabel={`Actions for ${name}`}
         deleteItem={{ label: 'Delete card…', icon: 'trash', danger: true, onSelect: () => setDel(true) }}
       />
-      <div className="orch-body nodrag nowheel">
+      <div className="orch-body nodrag nowheel" ref={dropRef}>
         {taskWires.length > 0 && (
           <ul className="plain orch-tasks" aria-label="Task boards">
             {taskWires.map((w) => {
@@ -480,8 +505,14 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
             </section>
           )
         )}
+        <div className="orch-chatbar">
+          <LeadChatSwitcher threadId={id} lead={name} scope={project.name} />
+          <span className="spacer" />
+          <NewChatButton threadId={id} lead={name} iconOnly={!roomy} />
+        </div>
         <ThreadList
           threadId={id}
+          projectId={project.id}
           compact
           lead={name}
           actions={threadActions}
@@ -502,7 +533,7 @@ function OrchestratorTileImpl({ id, data, selected }: NodeProps<FlowNode>) {
           }
         />
       </div>
-      <div className="orch-input nodrag">
+      <div className="orch-input nodrag" ref={dropRef}>
         {reply && <ReplyChip reply={reply} onClear={() => setReply(null)} />}
         <div className="orch-box">
           <AttachChips att={att} inputRef={inputRef} />

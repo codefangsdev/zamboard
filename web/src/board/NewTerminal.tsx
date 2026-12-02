@@ -6,14 +6,14 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type RefObject } from 'react';
 import { errorMessage } from '../api';
-import { byPriority, hasYolo, setArmed, supportsProfiles, useArmed, useMachineAgents } from '../agents/catalog';
+import { agentProfiles, agentTagline, byPriority, hasYolo, isChatAgent, setArmed, useArmed, useMachineAgents } from '../agents/catalog';
 import { ModelPicker } from '../agents/ModelPicker';
 import { defaultChoice } from '../agents/models';
 import { useEffectiveSettings } from '../agents/settings';
 import { onMachine, YoloConfirm } from '../agents/YoloConfirm';
 import { Button } from '../components/Button';
 import { FolderBrowser } from '../components/FolderBrowser';
-import { Checkbox, Field, SelectField, TextField } from '../components/form';
+import { Checkbox, Field, SegmentedControl, SelectField, TextField } from '../components/form';
 import { Icon } from '../components/Icon';
 import { Modal } from '../components/Modal';
 import { Popover } from '../components/Popover';
@@ -22,11 +22,15 @@ import { isRoot, partNamesOn, partOn, type Placement } from '../lib/parts';
 import { defaultPlacement, isMultiPart, lastPlacement, machineOfPlace, partOfPlace, placeFromValue, placeShort, placeValue, rememberPlacement, ROOT_VALUE } from '../lib/placement';
 import type { Agent, Machine, Project, ModelChoice } from '../lib/types';
 import { useMediaQuery } from '../lib/useMediaQuery';
+import { agentChoiceName, foldEngines, isApiEngine, picksOwnAccount } from '../nextcode/engines';
+import { nextcodeProvider } from '../settings/nextcodeSettings';
 import { useMachines, useProfiles } from '../store';
-import { AccountOptions, isProviderId } from '../providers/AccountOptions';
+import { AccountOptions, accountFor, isProviderId, NeedsProviderHint, needsProvider } from '../providers/AccountOptions';
 import { compatible, useProviders } from '../providers/providers';
 import { OTHER_VALUE, PlacePicker } from './PlacePicker';
 import { machineReady, machineStatus } from './sessionStatus';
+import { ResumeChatList } from '../chats/ResumeChatList';
+import type { ChatView } from '../chats/types';
 
 /** What the dock / Spawn tool would start. */
 export interface TerminalChoice {
@@ -52,15 +56,22 @@ export interface TerminalChoice {
   effort?: string;
 }
 
-/** Model and effort of the armed agent, in the forms. */
+/** Model and effort of the armed agent, in the forms (on an API provider: the provider's models). */
 function ModelField({ nt }: { nt: ReturnType<typeof useNewTerminal> }) {
-  if (!nt.agent?.models) return null;
+  // NextCode starts on Settings › NextCode's model; its chat picks another
+  if (!nt.agent || nt.ownAccount || (!nt.agent.models && !nt.providerId)) return null;
   return (
     <div className="field">
       <span className="field-label">Model and effort</span>
       <ModelPicker agent={nt.agent} value={nt.modelChoice} onChange={nt.setModelChoice} profileId={nt.profileId} />
     </div>
   );
+}
+
+/** What the agent field says about the agent: NextCode's line, else the command it runs. */
+function agentHint(a: Agent | undefined): string | undefined {
+  if (!a) return undefined;
+  return agentTagline(a) || `Runs ${a.command}`;
 }
 
 /** Pick the agent to show: armed (if installed here), else the machine's default. */
@@ -119,12 +130,19 @@ export function useNewTerminal(project: Project, spawn: (c: TerminalChoice) => P
 
   const agent = resolveAgent(ma.agents, armed, ma.defaultAgent);
   const agentId = agent?.id ?? '';
+  // NextCode has permission modes (Settings › NextCode) instead of Yolo
   const yoloable = hasYolo(agent);
   const yolo = yoloable ? (yoloChoice ?? settings.agents.yoloDefault) : false;
-  const profileOptions = agent && supportsProfiles(agent) ? profiles.filter((p) => p.machineId === machineId && p.agent === agent.id) : [];
+  // NextCode picks its account itself (Settings › NextCode): no login or provider to choose here
+  const ownAccount = picksOwnAccount(agent);
+  const profileOptions = ownAccount ? [] : agentProfiles(profiles, machineId, agent);
   // agents run on This PC, whatever machine they work on, so any provider that can run this one
-  const providerOptions = agent ? providers.filter((p) => compatible(agent, p)) : [];
-  const account = profileOptions.some((p) => p.id === profileId) || providerOptions.some((p) => p.id === profileId) ? profileId : '';
+  const providerOptions = agent && !ownAccount ? providers.filter((p) => compatible(agent, p)) : [];
+  // a custom agent on NextCode's API engine has no login: a provider always, Settings › NextCode's default first
+  const providersOnly = isApiEngine(agent) && !ownAccount;
+  const defaultProvider = nextcodeProvider(settings);
+  const account = accountFor(agent, profileId, { profiles: profileOptions, providers: providerOptions }, defaultProvider);
+  const noProvider = !ownAccount && needsProvider(agent, providerOptions);
   const defaultProfile = settings.agents.profiles?.[machineId]?.[agentId] ?? '';
   const modelDefault = defaultChoice(settings, undefined, agentId);
   const modelChoice = modelChoices[agentId] ?? modelDefault;
@@ -156,16 +174,18 @@ export function useNewTerminal(project: Project, spawn: (c: TerminalChoice) => P
     preset: agentId,
     name: name.trim(),
     cwd: place ? (isRoot(place) ? '' : cwd.trim()) : cwd.trim() || (partOn(project, machineId)?.path ?? ''),
-    yolo: yoloable && yoloChoice !== undefined ? yoloChoice : undefined,
-    profileId: account && !isProviderId(account) ? account : undefined,
-    providerId: isProviderId(account) ? account : undefined,
-    model: modelChoices[agentId]?.model,
-    effort: modelChoices[agentId]?.effort,
+    // NextCode asks in the permission mode of its settings, never in the hub's Yolo default
+    yolo: isChatAgent(agent) ? false : yoloable && yoloChoice !== undefined ? yoloChoice : undefined,
+    // NextCode names none of these: the hub starts it on Settings › NextCode's account and model
+    profileId: !ownAccount && account && !isProviderId(account) ? account : undefined,
+    providerId: !ownAccount && isProviderId(account) ? account : undefined,
+    model: ownAccount ? undefined : modelChoices[agentId]?.model,
+    effort: ownAccount ? undefined : modelChoices[agentId]?.effort,
   });
 
   /** Returns true on success. */
   const create = async (): Promise<boolean> => {
-    if (!machineId || !agentId || creating) return false;
+    if (!machineId || !agentId || creating || noProvider) return false;
     setCreating(true);
     try {
       const ok = await spawn(choice());
@@ -214,7 +234,15 @@ export function useNewTerminal(project: Project, spawn: (c: TerminalChoice) => P
     providerId: isProviderId(account) ? account : '',
     /** Whether there is any choice of account to show. */
     hasAccounts: profileOptions.length > 0 || providerOptions.length > 0,
+    /** NextCode: it starts on its own account and model (Settings › NextCode). */
+    ownAccount,
     defaultProfile,
+    /** NextCode's API engine: the account is an API provider, never a login. */
+    providersOnly,
+    /** Settings › NextCode's provider for the API engine ('' = none). */
+    defaultProvider,
+    /** The API engine with no API provider at all: nothing can start it. */
+    noProvider,
     /** Another account: a model of the old one would not exist on it. */
     setProfileId: (v: string) => {
       if (isProviderId(v) !== isProviderId(account) || (isProviderId(v) && v !== account)) setModelChoices((m) => ({ ...m, [agentId]: {} }));
@@ -230,7 +258,7 @@ export function useNewTerminal(project: Project, spawn: (c: TerminalChoice) => P
     create,
     choice,
     project,
-    canCreate: !!machineId && !!agentId && !creating,
+    canCreate: !!machineId && !!agentId && !creating && !noProvider,
   };
 }
 
@@ -266,13 +294,14 @@ function serverHint(nt: NT): string | undefined {
     : 'Agents run on This PC. On a server you get a plain shell.';
 }
 
-/** Agent options grouped like the pickers: Detected · Your agents · Shell · Not installed. */
+/** Agent options grouped like the pickers: Detected · Your agents · Shell · Not installed. NextCode once. */
 function AgentOptions({ nt }: { nt: NT }) {
   if (nt.agents.length === 0) return <option value="">{nt.agentsError ? 'Agents unavailable' : 'Loading…'}</option>;
-  const detected = nt.agents.filter((a) => a.source !== 'custom' && a.kind === 'agent' && a.available !== false).sort(byPriority);
-  const mine = nt.agents.filter((a) => a.source === 'custom').sort((a, b) => a.name.localeCompare(b.name));
-  const shells = nt.agents.filter((a) => a.source !== 'custom' && a.kind === 'shell');
-  const missing = nt.agents.filter((a) => a.source !== 'custom' && a.kind === 'agent' && a.available === false).sort(byPriority);
+  const agents = foldEngines(nt.agents, nt.agentId);
+  const detected = agents.filter((a) => a.source !== 'custom' && a.kind === 'agent' && a.available !== false).sort(byPriority);
+  const mine = agents.filter((a) => a.source === 'custom').sort((a, b) => a.name.localeCompare(b.name));
+  const shells = agents.filter((a) => a.source !== 'custom' && a.kind === 'shell');
+  const missing = agents.filter((a) => a.source !== 'custom' && a.kind === 'agent' && a.available === false).sort(byPriority);
   const opt = (a: Agent) => (
     <option key={a.id} value={a.id} disabled={a.available === false}>
       {a.name}
@@ -286,6 +315,20 @@ function AgentOptions({ nt }: { nt: NT }) {
       {shells.map(opt)}
       {missing.length > 0 && <optgroup label="Not installed">{missing.map(opt)}</optgroup>}
     </>
+  );
+}
+
+/**
+ * The login profile or API provider of the forms. NextCode's API engine lists its API providers
+ * only, and says where to add one while there is none.
+ */
+function AccountField({ nt, className }: { nt: NT; className?: string }) {
+  if (nt.noProvider) return <NeedsProviderHint />;
+  if (!nt.hasAccounts) return null;
+  return (
+    <SelectField label={nt.providersOnly ? 'API provider' : 'Login profile'} value={nt.profileId} onChange={(e) => nt.setProfileId(e.target.value)} className={className}>
+      <AccountOptions profiles={nt.profileOptions} defaultProfile={nt.defaultProfile} providers={nt.providerOptions} providersOnly={nt.providersOnly} defaultProvider={nt.defaultProvider} />
+    </SelectField>
   );
 }
 
@@ -308,6 +351,53 @@ const askMachine = (nt: NT) => !nt.multi || nt.placeValue === OTHER_VALUE;
 /** "Place in" for the forms (renders nothing in a single-part project). */
 function PlaceField({ nt, size = 'sm' }: { nt: NT; size?: 'sm' | 'md' }) {
   return <PlacePicker project={nt.project} value={nt.placeValue} onChange={nt.setPlace} other size={size} />;
+}
+
+/** The board's side of "Resume a chat": its id for the dialogs, and the Resume dialog to open. */
+export interface ResumeFrom {
+  workspaceId: string;
+  onResume: (c: ChatView) => void;
+}
+
+type NtTab = 'fresh' | 'resume';
+
+/** "Start fresh / Resume a chat" at the top of the new console form (mockup 4). */
+function NtTabs({ tab, onTab }: { tab: NtTab; onTab: (t: NtTab) => void }) {
+  return (
+    <SegmentedControl
+      label="New console"
+      block
+      size="sm"
+      className="nt-tabs"
+      value={tab}
+      onChange={onTab}
+      options={[
+        { value: 'fresh', label: 'Start fresh' },
+        { value: 'resume', label: 'Resume a chat', title: 'A conversation an agent had in this project, where it started' },
+      ]}
+    />
+  );
+}
+
+/** The chats of the place picked in the form, the armed agent's first. */
+function ResumeTab({ nt, from, onDone }: { nt: NT; from: ResumeFrom; onDone: () => void }) {
+  return (
+    <div className="nt-resume">
+      <ResumeChatList
+        project={nt.project}
+        workspaceId={from.workspaceId}
+        place={nt.multi ? (nt.placeValue === OTHER_VALUE ? ROOT_VALUE : nt.placeValue) : ''}
+        onPlace={nt.setPlace}
+        agent={nt.agentId}
+        onResume={(c) => {
+          onDone();
+          from.onResume(c);
+        }}
+        onShown={onDone}
+      />
+      <p className="fs-xs text-3">Chats started in another place are under that place.</p>
+    </div>
+  );
 }
 
 /** Yolo needs a confirmation every time it is switched on for a spawn. */
@@ -391,7 +481,7 @@ function NewTerminalDock({ nt, onBrowse }: { nt: NT; onBrowse: () => void }) {
         </div>
       )}
 
-      <div className="input-group has-lead dock-preset" title={nt.agentsError || (nt.agent ? `Runs ${nt.agent.command}` : 'Agent')}>
+      <div className="input-group has-lead dock-preset" title={nt.agentsError || agentHint(nt.agent) || 'Agent'}>
         <span className="ig-lead">
           <span className="swatch" style={{ '--swatch': nt.agent?.color } as CSSProperties} aria-hidden="true" />
         </span>
@@ -401,12 +491,12 @@ function NewTerminalDock({ nt, onBrowse }: { nt: NT; onBrowse: () => void }) {
       </div>
 
       {nt.hasAccounts && (
-        <div className="input-group has-lead dock-profile" title="Login profile or API provider">
+        <div className="input-group has-lead dock-profile" title={nt.providersOnly ? 'API provider' : 'Login profile or API provider'}>
           <span className="ig-lead">
             <Icon name="user" />
           </span>
-          <select className="control control-sm" value={nt.profileId} onChange={(e) => nt.setProfileId(e.target.value)} aria-label="Login profile">
-            <AccountOptions profiles={nt.profileOptions} defaultProfile={nt.defaultProfile} providers={nt.providerOptions} />
+          <select className="control control-sm" value={nt.profileId} onChange={(e) => nt.setProfileId(e.target.value)} aria-label={nt.providersOnly ? 'API provider' : 'Login profile'}>
+            <AccountOptions profiles={nt.profileOptions} defaultProfile={nt.defaultProfile} providers={nt.providerOptions} providersOnly={nt.providersOnly} defaultProvider={nt.defaultProvider} />
           </select>
         </div>
       )}
@@ -456,7 +546,7 @@ function NewTerminalDock({ nt, onBrowse }: { nt: NT; onBrowse: () => void }) {
 
       <span className="dock-sep" aria-hidden="true" />
 
-      <Button type="submit" variant="primary" size="sm" icon="plus" loading={nt.creating} disabled={!nt.canCreate && !nt.creating}>
+      <Button type="submit" variant="primary" size="sm" icon="plus" loading={nt.creating} disabled={!nt.canCreate && !nt.creating} title={nt.noProvider ? 'Add an API provider in Settings › API providers first' : undefined}>
         New terminal
       </Button>
       {yolo.dialog}
@@ -465,8 +555,9 @@ function NewTerminalDock({ nt, onBrowse }: { nt: NT; onBrowse: () => void }) {
 }
 
 /** Same form as a modal for narrow screens. */
-function NewTerminalSheet({ nt, onClose, onBrowse }: { nt: NT; onClose: () => void; onBrowse: () => void }) {
+function NewTerminalSheet({ nt, onClose, onBrowse, resume }: { nt: NT; onClose: () => void; onBrowse: () => void; resume?: ResumeFrom }) {
   const yolo = useYoloToggle(nt);
+  const [tab, setTab] = useState<NtTab>('fresh');
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (await nt.create()) onClose();
@@ -479,65 +570,72 @@ function NewTerminalSheet({ nt, onClose, onBrowse }: { nt: NT; onClose: () => vo
       size="sm"
       dismissable={!nt.creating}
       footer={
-        <>
-          <Button variant="secondary" onClick={onClose} disabled={nt.creating}>
+        tab === 'resume' ? (
+          <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" form="new-terminal-form" variant="primary" icon="plus" loading={nt.creating} disabled={!nt.canCreate && !nt.creating}>
-            Start terminal
-          </Button>
-        </>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={onClose} disabled={nt.creating}>
+              Cancel
+            </Button>
+            <Button type="submit" form="new-terminal-form" variant="primary" icon="plus" loading={nt.creating} disabled={!nt.canCreate && !nt.creating}>
+              Start terminal
+            </Button>
+          </>
+        )
       }
     >
-      <form id="new-terminal-form" className="form" onSubmit={submit}>
-        <fieldset disabled={nt.creating}>
-          <PlaceField nt={nt} size="md" />
-          {askMachine(nt) && (
-            <SelectField label="Machine" value={nt.machineId} onChange={(e) => nt.changeMachine(e.target.value)} hint={serverHint(nt)}>
-              <MachineOptions nt={nt} />
+      {resume && <NtTabs tab={tab} onTab={setTab} />}
+      {resume && tab === 'resume' ? (
+        <ResumeTab nt={nt} from={resume} onDone={onClose} />
+      ) : (
+        <form id="new-terminal-form" className="form" onSubmit={submit}>
+          <fieldset disabled={nt.creating}>
+            <PlaceField nt={nt} size="md" />
+            {askMachine(nt) && (
+              <SelectField label="Machine" value={nt.machineId} onChange={(e) => nt.changeMachine(e.target.value)} hint={serverHint(nt)}>
+                <MachineOptions nt={nt} />
+              </SelectField>
+            )}
+            <SelectField
+              label="Agent"
+              value={nt.agentId}
+              onChange={(e) => nt.setAgentId(e.target.value)}
+              hint={agentHint(nt.agent)}
+              error={nt.agentsError || undefined}
+            >
+              <AgentOptions nt={nt} />
             </SelectField>
-          )}
-          <SelectField
-            label="Agent"
-            value={nt.agentId}
-            onChange={(e) => nt.setAgentId(e.target.value)}
-            hint={nt.agent ? `Runs ${nt.agent.command}` : undefined}
-            error={nt.agentsError || undefined}
-          >
-            <AgentOptions nt={nt} />
-          </SelectField>
-          <ModelField nt={nt} />
-          {nt.hasAccounts && (
-            <SelectField label="Login profile" value={nt.profileId} onChange={(e) => nt.setProfileId(e.target.value)}>
-              <AccountOptions profiles={nt.profileOptions} defaultProfile={nt.defaultProfile} providers={nt.providerOptions} />
-            </SelectField>
-          )}
-          {askCwd(nt) && (
-            <Field label="Working directory" optional hint={nt.place ? 'Leave empty to start in the part’s folder.' : 'Leave empty to start in the project folder.'}>
-              {({ labelId: _l, ...a11y }) => (
-                <div className="input-group has-lead has-addon">
-                  <span className="ig-lead">
-                    <Icon name="folder" />
-                  </span>
-                  <input
-                    className="control mono"
-                    placeholder={cwdPlaceholder(nt)}
-                    value={nt.cwd}
-                    onChange={(e) => nt.setCwd(e.target.value)}
-                    spellCheck={false}
-                    {...a11y}
-                  />
-                  <Button className="ig-addon" onClick={onBrowse} disabled={!nt.machine}>
-                    Browse
-                  </Button>
-                </div>
-              )}
-            </Field>
-          )}
-          <TextField label="Name" optional placeholder={nt.agent?.name ?? 'Claude Code'} value={nt.name} onChange={(e) => nt.setName(e.target.value)} maxLength={80} />
-          {nt.yoloable && <Checkbox checked={nt.yolo} onChange={() => yolo.toggle()} label="Yolo: run without permission prompts" />}
-        </fieldset>
-      </form>
+            <ModelField nt={nt} />
+            <AccountField nt={nt} />
+            {askCwd(nt) && (
+              <Field label="Working directory" optional hint={nt.place ? 'Leave empty to start in the part’s folder.' : 'Leave empty to start in the project folder.'}>
+                {({ labelId: _l, ...a11y }) => (
+                  <div className="input-group has-lead has-addon">
+                    <span className="ig-lead">
+                      <Icon name="folder" />
+                    </span>
+                    <input
+                      className="control mono"
+                      placeholder={cwdPlaceholder(nt)}
+                      value={nt.cwd}
+                      onChange={(e) => nt.setCwd(e.target.value)}
+                      spellCheck={false}
+                      {...a11y}
+                    />
+                    <Button className="ig-addon" onClick={onBrowse} disabled={!nt.machine}>
+                      Browse
+                    </Button>
+                  </div>
+                )}
+              </Field>
+            )}
+            <TextField label="Name" optional placeholder={nt.agent?.name ?? 'Claude Code'} value={nt.name} onChange={(e) => nt.setName(e.target.value)} maxLength={80} />
+            {nt.yoloable && <Checkbox checked={nt.yolo} onChange={() => yolo.toggle()} label="Yolo: run without permission prompts" />}
+          </fieldset>
+        </form>
+      )}
       {yolo.dialog}
     </Modal>
   );
@@ -547,15 +645,16 @@ function NewTerminalSheet({ nt, onClose, onBrowse }: { nt: NT; onClose: () => vo
  * Agent chip of the command bar: the armed agent (and machine when not the project's).
  * Opens the new-console form as a popover (desktop) or the sheet (narrow screens).
  */
-export function AgentChip({ nt, anchor }: { nt: NT; anchor?: RefObject<HTMLElement | null> }) {
+export function AgentChip({ nt, anchor, resume }: { nt: NT; anchor?: RefObject<HTMLElement | null>; resume?: ResumeFrom }) {
   const compact = useMediaQuery('(max-width: 899px)');
   const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState<NtTab>('fresh');
   const [browsing, setBrowsing] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
   const remote = nt.machine && nt.machine.id !== nt.project.machineId;
   // several parts: where the next console goes, always ("Claude Code · Root", "Claude Code · admin")
   const where = nt.place ? placeShort(nt.project, nt.place) : nt.multi ? (nt.machine?.name ?? '') : remote ? (nt.machine?.name ?? '') : '';
-  const label = nt.agent ? `${nt.agent.name}${where ? ` · ${where}` : ''}` : 'Pick an agent';
+  const label = nt.agent ? `${agentChoiceName(nt.agent, nt.agents)}${where ? ` · ${where}` : ''}` : 'Pick an agent';
   const folderBrowser = browsing && nt.machine && (
     <FolderBrowser
       machineId={nt.machine.id}
@@ -585,17 +684,31 @@ export function AgentChip({ nt, anchor }: { nt: NT; anchor?: RefObject<HTMLEleme
         {nt.yolo && <Icon name="bolt" className="agent-chip-yolo" />}
         <Icon name="chevronUp" className="agent-chip-chev" />
       </button>
-      {open && compact && <NewTerminalSheet nt={nt} onClose={() => setOpen(false)} onBrowse={() => setBrowsing(true)} />}
+      {open && compact && <NewTerminalSheet nt={nt} onClose={() => setOpen(false)} onBrowse={() => setBrowsing(true)} resume={resume} />}
       {open && !compact && (
-        <Popover anchor={anchor ?? ref} onClose={() => !browsing && setOpen(false)} label="New console" placement="above" align="start" className="nt-pop" width={340}>
-          <NewTerminalPanel
-            nt={nt}
-            onBrowse={() => setBrowsing(true)}
-            onDone={() => {
-              setOpen(false);
-              ref.current?.focus();
-            }}
-          />
+        <Popover anchor={anchor ?? ref} onClose={() => !browsing && setOpen(false)} label="New console" placement="above" align="start" className="nt-pop" width={resume && tab === 'resume' ? 460 : 340}>
+          {resume && (
+            <div className="nt-panel-tabs">
+              <div className="pop-head">
+                <Icon name="terminal" />
+                <strong>New console</strong>
+              </div>
+              <NtTabs tab={tab} onTab={setTab} />
+            </div>
+          )}
+          {resume && tab === 'resume' ? (
+            <ResumeTab nt={nt} from={resume} onDone={() => setOpen(false)} />
+          ) : (
+            <NewTerminalPanel
+              nt={nt}
+              onBrowse={() => setBrowsing(true)}
+              head={!resume}
+              onDone={() => {
+                setOpen(false);
+                ref.current?.focus();
+              }}
+            />
+          )}
         </Popover>
       )}
       {folderBrowser}
@@ -604,7 +717,7 @@ export function AgentChip({ nt, anchor }: { nt: NT; anchor?: RefObject<HTMLEleme
 }
 
 /** The dock's controls stacked in a popover. */
-function NewTerminalPanel({ nt, onBrowse, onDone }: { nt: NT; onBrowse: () => void; onDone: () => void }) {
+function NewTerminalPanel({ nt, onBrowse, onDone, head = true }: { nt: NT; onBrowse: () => void; onDone: () => void; head?: boolean }) {
   const yolo = useYoloToggle(nt);
   const mstatus = nt.machine ? machineStatus(nt.machine) : null;
   const submit = async (e: FormEvent) => {
@@ -613,25 +726,23 @@ function NewTerminalPanel({ nt, onBrowse, onDone }: { nt: NT; onBrowse: () => vo
   };
   return (
     <form className="nt-panel form" onSubmit={submit} aria-label="New console">
-      <div className="pop-head">
-        <Icon name="terminal" />
-        <strong>New console</strong>
-      </div>
+      {head && (
+        <div className="pop-head">
+          <Icon name="terminal" />
+          <strong>New console</strong>
+        </div>
+      )}
       <PlaceField nt={nt} />
       {askMachine(nt) && (
         <SelectField label="Machine" value={nt.machineId} onChange={(e) => nt.changeMachine(e.target.value)} className="control-sm" hint={serverHint(nt) ?? (mstatus ? `Status: ${mstatus.label}` : undefined)}>
           <MachineOptions nt={nt} />
         </SelectField>
       )}
-      <SelectField label="Agent" value={nt.agentId} onChange={(e) => nt.setAgentId(e.target.value)} className="control-sm" error={nt.agentsError || undefined}>
+      <SelectField label="Agent" value={nt.agentId} onChange={(e) => nt.setAgentId(e.target.value)} className="control-sm" error={nt.agentsError || undefined} hint={agentTagline(nt.agent) || undefined}>
         <AgentOptions nt={nt} />
       </SelectField>
       <ModelField nt={nt} />
-      {nt.hasAccounts && (
-        <SelectField label="Login profile" value={nt.profileId} onChange={(e) => nt.setProfileId(e.target.value)} className="control-sm">
-          <AccountOptions profiles={nt.profileOptions} defaultProfile={nt.defaultProfile} providers={nt.providerOptions} />
-        </SelectField>
-      )}
+      <AccountField nt={nt} className="control-sm" />
       {askCwd(nt) && (
         <Field label="Working directory" optional>
           {({ labelId: _l, ...a11y }) => (

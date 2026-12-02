@@ -62,8 +62,9 @@ The web's way to run `nextboard update` (README, Update): whether a newer releas
 
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
-| GET | `/api/hub/update` | yes | — | `HubUpdate`. Asks GitHub at most once an hour (after a failure, again after 10 minutes); a dev build asks nothing. |
+| GET | `/api/hub/update` | yes | `?fresh=1` (optional) | `HubUpdate`. Asks GitHub at most once an hour (after a failure, again after 10 minutes); a dev build asks nothing. `fresh=1` is About this hub's Check for updates: GitHub is asked now, unless the last check is under 30 seconds old (then that one stands), so pressing it again and again stays within GitHub's limit. |
 | POST | `/api/hub/update` | admin | `{"version":"v0.9.1"}` (optional: the release the owner confirmed) | `202 Job` (kind `hubUpdate`, purpose = the tag). `409` `dev_build` · `not_service` (not started by its service, so it cannot restart itself: use `nextboard update` where it runs) · `not_writable` (the binary's folder) · `update_running` (`jobId`) · `restart_pending` (swapped in, not restarted yet) · `up_to_date` · `version_changed` (the newest release is no longer the one asked). `502 check_failed` (GitHub could not be asked). `403` for a device. |
+| POST | `/api/hub/update/remind` | admin | `{"action":"skip","version":"v0.9.1"}` or `{"action":"later"}` | `{"skipped"?,"remindAfter"?,"remind":false}`: the owner's answer to the update popup. `skip` never asks for that release again (a newer one asks); `later` keeps it away for 24 hours. Kept by the hub (`<data>/update-reminder.json`), so every browser and device follows it. `400 bad_action`, `400 bad_version` (not a release tag). |
 
 ```jsonc
 // HubUpdate
@@ -83,9 +84,14 @@ The web's way to run `nextboard update` (README, Update): whether a newer releas
   "restarts": [              // when an update can start: every instance whose service runs this binary, this one too
     { "name": "default", "listen": "127.0.0.1:12312", "service": "nextboard.service" },
     { "name": "work", "listen": "127.0.0.1:12412", "service": "nextboard-work.service", "self": true }
-  ]
+  ],
+  "skipped": "v0.9.0",       // the release the owner skipped for good (the popup's Skip this version)
+  "remindAfter": "2026-11-16T09:00:00Z",   // Skip for now: no popup before then
+  "remind": true             // ask now: a newer release is out, not skipped, not put off, nothing installing or swapped in
 }
 ```
+
+- **Update popup** (DESIGN.md §3.4): when the web app opens and `remind` is true, it offers the release to the owner (admin only; a device or a dev build never sees it). Update now starts the update (`POST /api/hub/update`) and shows its progress in the popup; Skip this version and Skip for now (and closing it) answer through `POST /api/hub/update/remind`. An open app asks again every hour and when its tab comes back, so a day that ran out is seen without a reload; one opening never asks twice about the same release.
 
 - **Channel:** a stable build follows the latest stable release; a beta follows the newest release of any kind, beta or stable (`v0.9.0-beta.3`, then `v0.9.0`). Never an older one, never a draft. A dev build follows none: update it with `git pull` and a rebuild.
 - **The job** (events `{"type":"job"}`, API-studio.md §1.2) has the phases `download` (with `pct`), `verify` (SHA-256 against the release's `checksums.txt`), `swap`, `restarting`, then `done` with `result` `{"from","to","binary","old","restart":true,"restarts":["default","work"]}`. Assets must come from the repository's own releases (`https://github.com/<repo>/releases/download/…`); nothing from the download runs. The new binary is written next to the old one, which stays as `<binary>.old`, then renamed over it in one step. To go back: `nextboard update --version <old tag> --force`, or move `<binary>.old` back and restart the service.
@@ -310,6 +316,56 @@ Ways to read it, easiest first:
 - **CLI:** `nextboard connlog [--machine <name|id>] [-n 50] [--json] [--data-dir <dir>]`. It reads the file directly, so it still works when the hub is down.
 - **File:** `jq` on `<data>/logs/connections.jsonl`.
 
+## Host resources
+
+The CPU, memory, GPUs, temperatures and disks of This PC, the computer that runs the hub, and which consoles use the most of it. The hub reads what the system offers and needs nothing installed (`internal/hostres`).
+
+- **Where the readings come from:** on Linux, from `/proc` and `/sys`.
+  - **CPU:** `/proc/stat`, the share busy since the last reading, of the whole and of each thread.
+  - **Memory:** `/proc/meminfo`. `used` is total less available.
+  - **Temperatures:** `/sys/class/hwmon`, one sensor per device: a CPU's `Tctl`, `Tdie` or `Package id 0`; a GPU's `edge`; a disk's `Composite`; else its hottest. A board gives its hottest. An ACPI zone is used only when no board sensor reads.
+  - **GPUs:** `/sys/class/drm` and their names from `pci.ids`.
+    - amdgpu: `gpu_busy_percent`, VRAM and power.
+    - Intel (i915, xe): busy as the time out of RC6 or idle, and power from the energy counter.
+    - NVIDIA: `nvidia-smi`, at most every 5 s.
+  - **Disks:** the filesystems of the data folder and of `/`.
+  - Other systems answer `supported: false`.
+- **Slow and stuck sensors:**
+  - A sensor whose read takes 0.3 ms or more (a disk's SMART command, a board's WMI) is read again only every 20 s.
+  - A read that takes over 5 s waits on a driver that does not answer (an i915 fan sensor did, for good). That file is not read again, and a new reader carries on.
+- **Pace:** every 2 s while a view of the details asks (for 6 s after each ask); every 5 s while a page is connected to `/api/events`; every 30 s otherwise. The hub keeps the last hour, one point every 15 s.
+- **Consoles:** every process of a console has `NEXTBOARD_SESSION_ID` in its environment, and so do its children. Their CPU and resident memory are added up per console. The hub's own process is `hub`. Consoles of another NextBoard on This PC are left out.
+- **Level:**
+  - `hot` when the hottest sensor (CPU, GPU or disk) or memory passes the red line.
+  - `warn` past the amber line, or for 90 % CPU held for a minute.
+  - `why` says which readings.
+  - The lines are `settings.host`: `warnTempC` 80, `hotTempC` 90, `warnMemPct` 85, `hotMemPct` 95. Each pair must satisfy 40 ≤ warn < hot ≤ 120 for °C and 50 ≤ warn < hot ≤ 100 for %.
+- **Alert:** This PC `hot` for 30 s is told once as an attention item `hostHot` (title `<hostname> runs hot`, body `why`). It is told again only after 5 minutes out of `hot`. Turned off with `settings.notifications.host`.
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/host/resources` | `{ "host": Host }`. Asking keeps the 2 s pace for 6 s, and the first ask in a while waits up to 0.5 s for a reading with the consoles |
+| GET | `/api/host/resources?history=1` | `{ "host": Host, "history": [Point] }`: the last hour, oldest first |
+
+```jsonc
+// Host
+{
+  "at": "…", "supported": true, "os": "linux", "hostname": "devbox", "uptimeSec": 1223924,
+  "cpu": { "model": "AMD Ryzen 5 3600XT 6-Core Processor", "threads": 12, "percent": 7.6, "cores": [5.9, …], "load": [1.3, 0.97, 1.15] },
+  "memory": { "total": 16678514688, "used": 7264038912, "available": 9414475776, "cached": 6156271616, "swapTotal": 21474828288, "swapUsed": 6607634432 },
+  "gpus": [{ "name": "Intel Arc A380", "vendor": "intel", "driver": "i915", "busy": 65.1, "tempC": 55, "powerW": 17.6, "vramUsed": null, "vramTotal": null }],
+  "temps": [{ "kind": "cpu", "label": "CPU", "c": 68.5, "sensor": "k10temp" }, …], // kind: cpu | gpu | disk | board | other
+  "disks": [{ "path": "/", "used": 430009896960, "total": 501809635328 }],
+  "hottest": { "kind": "cpu", "label": "CPU", "c": 68.5, "sensor": "k10temp" }, // null without sensors
+  "level": "ok", "why": "",                                                      // ok | warn | hot
+  "consoles": [{ "sessionId": "s_…", "cpu": 18.2, "rss": 1288490188, "procs": 7, "handle": "Raka", "name": "Claude Code",
+                 "agent": "claude", "projectId": "p_…", "projectName": "Shop API", "workspaceId": "w_…" }] // at most 6, heaviest first
+}
+// Point: { "at": 1800000000, "cpu": 23.1, "mem": 43.5, "gpu": 8, "temp": 62 } (gpu and temp null without them)
+```
+
+`/api/events` sends `{ "type": "host", "host": Host }` without `consoles` with each reading while a page is connected.
+
 ## Sessions
 
 ```jsonc
@@ -325,9 +381,12 @@ Ways to read it, easiest first:
   "startedAt": "…", "lastOutputAt": "…",
   "error": "",
   "color": "#d97757",           // the preset's accent
-  "machineName": "This PC"
+  "machineName": "This PC",
+  "rev": 1795412845123456       // see below
 }
 ```
+
+`rev` numbers the records of every console in the order the hub read them: of two records of one console, the one with the higher `rev` is the newer. A client that gets a console both from a reply and from `/api/events` keeps the newer one, because a reply can arrive after an event about a later change. For example, a NextCode console is ready before the reply that made it goes out. `rev` keeps rising when the hub starts again: it counts from the clock's microseconds.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
@@ -341,9 +400,17 @@ Ways to read it, easiest first:
 | POST | `/api/sessions/{id}/kill` | — | `Session` (the process is stopped, the node stays, status `exited`) |
 | POST | `/api/sessions/{id}/input` | `{"data":"ls -la\r"}` | `{"ok":true}` (a quick action for mobile) |
 
-Desktop apps on the board: see [API-gui.md](API-gui.md). Uptime monitoring: see [API-uptime.md](API-uptime.md). Credentials: see [API-vault.md](API-vault.md).
+Desktop apps on the board: see [API-gui.md](API-gui.md). Uptime monitoring: see [API-uptime.md](API-uptime.md). Credentials: see [API-vault.md](API-vault.md). Databases: see [API-db.md](API-db.md).
 
 Boards, projects, workspaces, machine files and assets: see [API-board.md](API-board.md) (board v2 per workspace; the old `GET/PUT /api/board` has been removed). `Session` also has `projectId` and `workspaceId`.
+
+## Connection to the hub
+
+How fast a browser reaches the hub, for the header's connection chip. The round trip is timed over `/api/events` (ping and pong, below) every 15 s while the page is shown. The speed test runs only when the user asks, because a phone pays for the data.
+
+- `GET /api/net` → `{ "proxied": true }`: whether the request came through a reverse proxy (it set `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP`, `Forwarded` or `Via`).
+- `GET /api/net/download?bytes=N` → `N` bytes (default 10 MB, 1 to 64 MB, else `400`) that do not compress, `Content-Type: application/octet-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no` (nginx passes them on as they come). The browser times them from the first bytes on.
+- `POST /api/net/upload` (any body up to 32 MB, else `413`) → `{ "bytes": N, "ms": M }`: the body is read and thrown away. The browser times the upload itself; a proxy that holds the whole body first would make `ms` its own time. A proxy with a lower limit answers `413` before the hub sees anything (nginx: `client_max_body_size`, 1 MB unless set).
 
 ## WebSocket
 
@@ -360,19 +427,24 @@ Server → client, JSON text frames:
 { "type": "machines" }                         // after a bulk action: refetch the list
 { "type": "device",   "device": Device }
 { "type": "deviceRemoved",  "id": "d_…" }
+{ "type": "host",     "host": Host }         // This PC's reading, without consoles (Host resources)
 // + project/board v2 events: see API-board.md §3 (project, projectRemoved, boardOps)
 ```
 
 The client does not need to send anything. The server pings every 30 seconds.
 
+Client → server, to time the round trip (Connection to the hub): `{ "type": "ping", "id": 7 }`. The hub answers that socket only with `{ "type": "pong", "id": 7 }`, in order with its other frames. Any other frame is ignored.
+
 ### `/api/sessions/{id}/ws`
 
 - **Server → client**
   - **Binary** frames: raw terminal output. The **first** binary frame is always the scrollback snapshot (may be empty). The client calls `term.reset()` before writing the snapshot.
-  - JSON **text** frames: `{"t":"status","status":"exited","exitCode":0,"busy":false}` when the status changes.
+  - JSON **text** frames: `{"t":"status","status":"exited","exitCode":0,"busy":false}` when the status changes; `{"t":"size","c":<cols>,"r":<rows>}` the terminal's size, first on every connect (before the snapshot, so it replays at the size it was written for) and again whenever it changes. Every view sets its screen to this size, however big the view is: a larger one leaves room, a smaller one is cut. A view that drew at its own size while the program drew at another's wrapped the program's lines differently, and an inline TUI (an agent's input box) was drawn twice.
 - **Client → server** (JSON text frames)
   - `{"t":"i","d":"<input>"}` keyboard input. While the process is still `starting`, keystrokes (without terminal reports, ≤ 4 KiB) are kept and handed over as soon as the process exists; a failed start or reattach → dropped
-  - `{"t":"r","c":<cols>,"r":<rows>}` resize (the terminal size follows the last resize from any client)
+  - `{"t":"r","c":<cols>,"r":<rows>}` the size this view would take. It becomes the terminal's size when this view decides the size: the one last typed into or focused, else the first to send one (a view that decided and leaves hands it to the one used last of those left). The others' sizes are kept for when they are used.
+  - `{"t":"f"}` this view was focused or pressed: it decides the size now (a typed key `i` does the same).
+  - `{"t":"s","n":<lines>}` a mouse wheel over a console kept in tmux on a server (up when `n` < 0): tmux draws on the alternate screen, which has no scrollback in the client, so the wheel would become ↑/↓ and page a shell's history. The hub scrolls tmux's own history instead (copy mode, which ends at the bottom); a program there on the alternate screen itself (vim, less) gets Up/Down keys. Lines sent while one tmux command runs add up into the next; other consoles ignore it. The web sends it only while xterm shows the alternate screen and no program asked for the mouse.
 - Ping every 30 seconds. A slow subscriber (buffer of 512 full, or more than 4 MiB of output waiting) is cut off; the client reconnects and repaints from the snapshot.
 - A revoked device → all its WebSockets are closed at once (close code 4401). The token is checked only when the connection opens; a WS that is already connected is not cut when the token expires.
 - A browser login that ends → all WebSockets of that login are closed (close code 4401): immediately on logout, within about 2 seconds at most on `nextboard reset-password` from another process or when the cookie expires. Other logins are not disturbed.

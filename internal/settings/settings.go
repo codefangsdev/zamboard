@@ -48,6 +48,9 @@ type Agents struct {
 	// KeepRecentProjects keeps the agents of that many most recently opened projects awake
 	// when idle, and starts them right after a hub restart: going back to one is instant.
 	KeepRecentProjects int `json:"keepRecentProjects"`
+	// ResumeTellChanges: a chat that resumes is told what changed in its place since it last
+	// ran, new commits and memory (docs/API-agents.md §29); a resume can ask otherwise.
+	ResumeTellChanges bool `json:"resumeTellChanges"`
 }
 
 // ModelChoice is a model and an effort ("" = the CLI's own choice).
@@ -78,6 +81,17 @@ type Notifications struct {
 	Finished       bool `json:"finished"`
 	Error          bool `json:"error"`
 	FinishedMinSec int  `json:"finishedMinSec"`
+	// Host: This PC runs hot or out of memory (host.hotTempC, host.hotMemPct)
+	Host bool `json:"host"`
+}
+
+// Host is where This PC's readings turn amber (warn) and red (hot) in the header, the
+// Machines page and the This PC card (docs/API.md, Host resources).
+type Host struct {
+	WarnTempC  int `json:"warnTempC"`
+	HotTempC   int `json:"hotTempC"`
+	WarnMemPct int `json:"warnMemPct"`
+	HotMemPct  int `json:"hotMemPct"`
 }
 
 // Shortcuts are the one-key board actions.
@@ -142,7 +156,17 @@ type Lead struct {
 	// Providers is the API provider the consoles the lead starts run on, by agent id; absent = the
 	// agent's login. An order that names an account wins.
 	Providers map[string]string `json:"providers,omitempty"`
+	// Language the lead speaks to the owner in: "" = the language the owner writes in, "id" =
+	// Bahasa Indonesia, "en" = English. Orders for agents stay in English.
+	Language string `json:"language"`
+	// MissionRounds and MissionHours limit a mission (docs/API-orchestration.md §22): lead
+	// turns, and hours since its approval, before the lead asks the owner whether to go on.
+	MissionRounds int `json:"missionRounds"`
+	MissionHours  int `json:"missionHours"`
 }
+
+// LeadLanguages are the languages lead.language may name, by code.
+var LeadLanguages = map[string]string{"id": "Bahasa Indonesia", "en": "English"}
 
 // Memory configures project memory (§12).
 type Memory struct {
@@ -161,6 +185,85 @@ type Editor struct {
 	OnSave []OnSaveRule `json:"onSave"`
 }
 
+// UI holds choices of the web app that every browser follows, so they live on the hub.
+type UI struct {
+	// OpenProjectsIn is where opening a project goes (docs/API-agents.md §11): "" asks each time,
+	// "board" opens its board, "code" its Code view.
+	OpenProjectsIn string `json:"openProjectsIn"`
+}
+
+// NextCode is NextCode's own section (docs/API-agents.md §30): how its consoles start. Its login
+// is its own profile (agents.profiles.<machine>.nextcode) and its model and effort the agent's
+// own defaults (agents.models.nextcode); none of it is shared with Claude Code's.
+type NextCode struct {
+	// PermissionMode is the mode a new NextCode console starts in (NextCodeModes).
+	PermissionMode string `json:"permissionMode"`
+	// IdleExitMin: an idle NextCode CLI ends after this many minutes (1–1440); the next message
+	// starts it again on the same conversation.
+	IdleExitMin int `json:"idleExitMin"`
+	// Provider is the API provider a new console of NextCode's own engine (agent nextcode-api)
+	// runs on when none is picked; that engine has no login (docs/API-agents.md §30). "" = none.
+	Provider string `json:"provider,omitempty"`
+	// Accounts are what NextCode runs on, in the order its model menu lists them: its own login
+	// profiles (pf_…, Claude or Codex) and API providers (ap_…). nil = not chosen yet: the web
+	// offers NextCode's default logins and the default provider.
+	Accounts []string `json:"accounts"`
+	// Account is the account a new console starts on, with Model ("" = the account's own); "" =
+	// the agent asked for, on its default login (docs/API-agents.md §30). Effort is NextCode's
+	// effort for new consoles on any account (NextCodeEfforts; "" = each model's own).
+	Account string `json:"account,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	// MCP are the ids of the hub's MCP servers (Settings › MCP servers) NextCode gets, on every
+	// engine; nil or empty = none. Nothing of a CLI's own or an account's connectors goes in.
+	MCP []string `json:"mcp,omitempty"`
+}
+
+// NextCodeEfforts are the values nextcode.effort may take: NextCode's own, the same on every
+// account (each launch fits it to the model).
+var NextCodeEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+
+// MaxNextCodeAccounts bounds nextcode.accounts.
+const MaxNextCodeAccounts = 32
+
+// IsNextCodeAccount reports whether id names an account NextCode can run on: a login profile or
+// an API provider.
+func IsNextCodeAccount(id string) bool {
+	return profileRe.MatchString(id) || providerRe.MatchString(id)
+}
+
+// WithoutAccount is the section with an account gone from it (a deleted login or provider):
+// changed reports whether it named it.
+func (n NextCode) WithoutAccount(id string) (NextCode, bool) {
+	changed := false
+	if n.Accounts != nil {
+		kept := make([]string, 0, len(n.Accounts))
+		for _, a := range n.Accounts {
+			if a == id {
+				changed = true
+			} else {
+				kept = append(kept, a)
+			}
+		}
+		n.Accounts = kept
+	}
+	if n.Account == id {
+		n.Account, n.Model, n.Effort, changed = "", "", "", true
+	}
+	if n.Provider == id {
+		n.Provider, changed = "", true
+	}
+	return n, changed
+}
+
+// NextCodeModes are the values nextcode.permissionMode may take: "default" asks before anything
+// not allowed, "acceptEdits" lets edits go ahead, "plan" plans first, "auto" lets Claude Code's
+// classifier decide, "bypassPermissions" asks nothing.
+var NextCodeModes = map[string]bool{"default": true, "acceptEdits": true, "plan": true, "auto": true, "bypassPermissions": true}
+
+// OpenProjectsIn are the values ui.openProjectsIn may take.
+var OpenProjectsIn = map[string]bool{"": true, "board": true, "code": true}
+
 // Settings is the whole document.
 type Settings struct {
 	SchemaVersion int           `json:"schemaVersion"`
@@ -176,6 +279,9 @@ type Settings struct {
 	Git           Git           `json:"git"`
 	Usage         Usage         `json:"usage"`
 	Editor        Editor        `json:"editor"`
+	UI            UI            `json:"ui"`
+	NextCode      NextCode      `json:"nextcode"`
+	Host          Host          `json:"host"`
 }
 
 // Defaults returns the document with every default.
@@ -194,15 +300,16 @@ func Defaults() Settings {
 			RoleAgents: map[string]string{"frontend": "claude", "backend": "codex", "testers": "gemini", "reviewers": "claude",
 				"design": "claude", "docs": "claude", "security": "codex", "general": ""},
 			LiveStatus: true, IDELink: true, HookChannel: "auto", ResumeOnRestart: "auto",
-			SleepAfterMin: 30, LazyStart: true, KeepRecentProjects: 2,
+			SleepAfterMin: 30, LazyStart: true, KeepRecentProjects: 2, ResumeTellChanges: true,
 			// out of preview on 2026-11-08 (ROADMAP #44): a hub that saved false keeps it
 			RemoteTools: true,
 		},
-		Notifications: Notifications{NeedsYou: true, Finished: true, Error: true, FinishedMinSec: 30},
+		Notifications: Notifications{NeedsYou: true, Finished: true, Error: true, FinishedMinSec: 30, Host: true},
+		Host:          Host{WarnTempC: 80, HotTempC: 90, WarnMemPct: 85, HotMemPct: 95},
 		Shortcuts: Shortcuts{Select: "v", Hand: "h", Spawn: "t", Pen: "p", Eraser: "e", Git: "g", Memory: "m",
 			Skills: "s", Loops: "l", Markdown: "d", NeedsYou: "n"},
 		Runner: Runner{DefaultAgent: "claude"},
-		Lead:   Lead{Name: DefaultLeadName, TalkFirst: true},
+		Lead:   Lead{Name: DefaultLeadName, TalkFirst: true, MissionRounds: 30, MissionHours: 4},
 		Delivery: Delivery{WhileWorking: "queue", StartingTimeoutSec: 60, NeedsYouTimeoutSec: 900, WorkingTimeoutSec: 1800,
 			ReconnectTimeoutSec: 300, SubmitDelayMs: 200, HumanTypingGuardSec: 2, PromptTimeoutSec: 120},
 		Commands: Commands{Planner: "auto", ConfirmTTLSec: 60, ReportTimeoutMin: 30, RiskyPatterns: []string{}},
@@ -210,6 +317,7 @@ func Defaults() Settings {
 		Git:      defaultGit(),
 		Usage:    defaultUsage(),
 		Editor:   Editor{OnSave: []OnSaveRule{}},
+		NextCode: NextCode{PermissionMode: "default", IdleExitMin: 30},
 	}
 }
 
@@ -306,7 +414,8 @@ func clone(v Settings) Settings {
 const maxOnSaveRules = 50
 
 var topLevel = map[string]bool{"schemaVersion": true, "lead": true, "agents": true, "notifications": true, "shortcuts": true, "runner": true,
-	"delivery": true, "commands": true, "memory": true, "previews": true, "git": true, "usage": true, "editor": true}
+	"delivery": true, "commands": true, "memory": true, "previews": true, "git": true, "usage": true, "editor": true,
+	"ui": true, "nextcode": true, "host": true}
 
 // Patch applies a JSON Merge Patch and returns the full new document.
 func (s *Store) Patch(patch []byte) (Settings, error) {
@@ -373,6 +482,7 @@ var (
 	machineRe  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	profileRe  = regexp.MustCompile(`^pf_[a-z0-9]{4,24}$`)
 	providerRe = regexp.MustCompile(`^ap_[a-z0-9]{4,24}$`)
+	mcpIDRe    = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 	modelRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$`)
 	effortRe   = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,23}$`)
 	shortcutRe = regexp.MustCompile(`^[a-z0-9!-/:-@\[-` + "`" + `{-~]$`)
@@ -382,6 +492,42 @@ var (
 var ErrBadShortcut = errors.New("invalid shortcut")
 
 func validate(s *Settings) error {
+	if !NextCodeModes[s.NextCode.PermissionMode] {
+		return badSetting("nextcode.permissionMode: default, acceptEdits, plan, auto or bypassPermissions")
+	}
+	if n := s.NextCode.IdleExitMin; n < 1 || n > 1440 {
+		return badSetting("nextcode.idleExitMin: 1 to 1440 minutes")
+	}
+	if s.NextCode.Provider != "" && !providerRe.MatchString(s.NextCode.Provider) {
+		return badSetting("nextcode.provider must be the id of an API provider")
+	}
+	if len(s.NextCode.Accounts) > MaxNextCodeAccounts {
+		return badSetting("nextcode.accounts: at most %d", MaxNextCodeAccounts)
+	}
+	seen := map[string]bool{}
+	for _, id := range s.NextCode.Accounts {
+		if !IsNextCodeAccount(id) || seen[id] {
+			return badSetting("nextcode.accounts: the ids of login profiles (pf_…) and API providers (ap_…), each once")
+		}
+		seen[id] = true
+	}
+	if a := s.NextCode.Account; a != "" && !IsNextCodeAccount(a) {
+		return badSetting("nextcode.account must be the id of a login profile or an API provider")
+	}
+	if m := s.NextCode.Model; m != "" && !modelRe.MatchString(m) {
+		return badSetting("nextcode.model is not a model name")
+	}
+	if len(s.NextCode.MCP) > 32 {
+		return badSetting("nextcode.mcp: at most 32")
+	}
+	for _, id := range s.NextCode.MCP {
+		if !mcpIDRe.MatchString(id) {
+			return badSetting("nextcode.mcp: the ids of MCP servers")
+		}
+	}
+	if e := s.NextCode.Effort; e != "" && !NextCodeEfforts[e] {
+		return badSetting("nextcode.effort: low, medium, high, xhigh or max")
+	}
 	s.Lead.Name = strings.TrimSpace(s.Lead.Name)
 	if n := len([]rune(s.Lead.Name)); n < 1 || n > 24 || strings.ContainsAny(s.Lead.Name, "\r\n") {
 		return badSetting("lead.name: 1 to 24 characters on one line")
@@ -398,6 +544,15 @@ func validate(s *Settings) error {
 	if e := s.Lead.Effort; e != "" && !effortRe.MatchString(e) {
 		return badSetting("lead.effort: an effort level")
 	}
+	if l := s.Lead.Language; l != "" && LeadLanguages[l] == "" {
+		return badSetting(`lead.language must be "", "id" or "en"`)
+	}
+	if n := s.Lead.MissionRounds; n < 1 || n > 500 {
+		return badSetting("lead.missionRounds: 1 to 500")
+	}
+	if n := s.Lead.MissionHours; n < 1 || n > 72 {
+		return badSetting("lead.missionHours: 1 to 72")
+	}
 	if len(s.Lead.Providers) > 64 {
 		return badSetting("lead.providers: at most 64 agents")
 	}
@@ -412,6 +567,9 @@ func validate(s *Settings) error {
 	}
 	if s.SchemaVersion != 1 {
 		return badSetting("schemaVersion must be 1")
+	}
+	if !OpenProjectsIn[s.UI.OpenProjectsIn] {
+		return badSetting(`ui.openProjectsIn must be "", "board" or "code"`)
 	}
 	if s.Editor.OnSave == nil {
 		s.Editor.OnSave = []OnSaveRule{}
@@ -498,6 +656,12 @@ func validate(s *Settings) error {
 	}
 	if n := s.Notifications.FinishedMinSec; n < 0 || n > 86400 {
 		return badSetting("notifications.finishedMinSec must be 0–86400")
+	}
+	if h := s.Host; h.WarnTempC < 40 || h.HotTempC > 120 || h.WarnTempC >= h.HotTempC {
+		return badSetting("host: 40 ≤ warnTempC < hotTempC ≤ 120")
+	}
+	if h := s.Host; h.WarnMemPct < 50 || h.HotMemPct > 100 || h.WarnMemPct >= h.HotMemPct {
+		return badSetting("host: 50 ≤ warnMemPct < hotMemPct ≤ 100")
 	}
 	if s.Runner.DefaultAgent != "claude" && s.Runner.DefaultAgent != "codex" {
 		return badSetting(`runner.defaultAgent must be "claude" or "codex"`)

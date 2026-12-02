@@ -1,15 +1,15 @@
-// Usage pill in the header (F2, docs/API-studio.md §10.1): the busiest window of the
-// default CLI on This PC, where agent CLIs run. Clicking it opens the popover and asks for a
+// Usage pill in the header (F2, docs/API-studio.md §10.1): the current session's window of
+// the default CLI on This PC, where agent CLIs run. Clicking it opens the popover and asks for a
 // report (a cached one under 30 s old is reused). Nothing runs by itself unless this
 // browser turned automatic checks on in Settings › Usage.
 
-import { lazy, Suspense, useEffect, useRef } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useEffectiveSettings } from '../agents/settings';
-import { studioStore, usageKey, useStudio } from '../studio/store';
 import { AgentMark } from './AgentMark';
 import { checkUsage } from './check';
-import { resetsShort } from './format';
-import { usageAgentOn, usageLevel, usageUi, useUsageOpen, useUsagePrefs, USAGE_AGENTS } from './prefs';
+import { untilShort } from './format';
+import { useHeadlineUsage } from './headline';
+import { usageAgentOn, usageLevel, usageUi, useUsageOpen, useUsagePrefs } from './prefs';
 
 const UsagePopover = lazy(() => import('./UsagePopover'));
 
@@ -18,17 +18,8 @@ export function UsagePill({ machineId }: { machineId: string }) {
   const prefs = useUsagePrefs();
   const settings = useEffectiveSettings();
   const ref = useRef<HTMLButtonElement>(null);
-  const reports = useStudio((s) => s.usage);
-  const loaded = useStudio((s) => s.usageLoaded);
-  const enabled = USAGE_AGENTS.filter((a) => usageAgentOn(settings, a.id)).map((a) => a.id as string);
+  const { agent, name, enabled, top, none } = useHeadlineUsage(machineId);
   const on = enabled.join();
-  const def = (settings.runner as { defaultAgent?: string } | undefined)?.defaultAgent ?? 'claude';
-  const agent = enabled.find((a) => a === def) ?? enabled[0] ?? USAGE_AGENTS[0].id;
-  const rep = reports[usageKey({ machineId, agent, profileId: '' })];
-
-  useEffect(() => {
-    if (!loaded) void studioStore.loadUsage();
-  }, [loaded]);
 
   // automatic checks (opt-in): when a board opens, if the last check is older than 3 min
   useEffect(() => {
@@ -36,12 +27,18 @@ export function UsagePill({ machineId }: { machineId: string }) {
     for (const a of on.split(',')) void checkUsage({ machineId, agent: a, maxAgeSec: 180, trigger: 'background' }).catch(() => undefined);
   }, [machineId, prefs.auto, on]);
 
-  const top = rep?.state === 'ok' ? [...(rep.windows ?? [])].sort((a, b) => b.usedPct - a.usedPct)[0] : undefined;
-  const name = USAGE_AGENTS.find((a) => a.id === agent)?.short ?? agent;
+  // the current session's window, as the CLI's own /usage leads with it
   const level = top ? usageLevel(top.usedPct) : 'ok';
   const label = top ? `${name} ${top.label}: ${top.usedPct}% used${top.resetsText ? `, ${top.resetsText.toLowerCase()}` : ''}` : `${name} usage`;
 
-  const reset = top?.resetsText ? resetsShort(top.resetsText) : '';
+  // the time left in the window ("2h"), as the agreed header has it; the clock time is in the tip
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!top?.resetsAt) return;
+    const t = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, [top?.resetsAt]);
+  const left = untilShort(top?.resetsAt, now);
 
   const toggle = () => {
     if (open) {
@@ -54,7 +51,7 @@ export function UsagePill({ machineId }: { machineId: string }) {
   };
 
   // nothing to show usage of: both CLIs are turned off in Settings › Agents
-  if (USAGE_AGENTS.every((a) => settings.agents.disabled?.[a.id])) return null;
+  if (none) return null;
 
   return (
     <>
@@ -73,7 +70,7 @@ export function UsagePill({ machineId }: { machineId: string }) {
         {top ? (
           <>
             <span className="tabular usage-pill-pct">{top.usedPct}%</span>
-            {reset && <span className="usage-pill-reset">{reset}</span>}
+            {left && <span className="usage-pill-reset tabular">{left}</span>}
           </>
         ) : (
           <span className="usage-pill-name">{name}</span>

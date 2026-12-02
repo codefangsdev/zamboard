@@ -482,11 +482,11 @@ textarea.control {
 .segmented {
   display: inline-flex;
   align-items: stretch;
-  gap: var(--s-1);
-  padding: var(--s-1);
-  border: var(--hairline) solid var(--glass-border);
+  gap: 2px;
+  padding: 3px;
+  border: var(--hairline) solid transparent;
   border-radius: var(--r-md);
-  background: var(--surface-input);
+  background: var(--surface-hover);
   max-width: 100%;
 }
 .segmented.block {
@@ -523,18 +523,18 @@ textarea.control {
   background: var(--surface-hover);
   color: var(--text);
 }
-.segmented-item[aria-current='page'] {
-  background: var(--surface-active);
-  color: var(--text);
-}
-/* a choice shows inverted, as a primary button does */
+.segmented-item[aria-current='page'],
 .segmented-item[aria-checked='true'] {
-  background: var(--c-primary);
-  color: var(--text-on-primary);
+  background: var(--tile-bg);
+  color: var(--text);
+  box-shadow:
+    var(--raise-shadow),
+    0 0 0 var(--hairline) var(--glass-border-strong);
 }
+/* the choice is raised out of its track (the islands design), not inverted */
 .segmented-item[aria-checked='true']:hover {
-  background: var(--c-primary-600);
-  color: var(--text-on-primary);
+  background: var(--tile-bg);
+  color: var(--text);
 }
 .segmented-item:disabled {
   opacity: var(--opacity-disabled);
@@ -692,6 +692,10 @@ textarea.control {
 }
 .dot-busy {
   background: var(--c-success);
+}
+/* an agent at work, as the tab's icon shows it (DESIGN.md §3.4) */
+.dot-working {
+  background: var(--viz-1);
 }
 /* The ring grows by scale and fades by opacity, which the compositor runs on its own: a growing
    box-shadow was a repaint of each busy dot on every frame, for as long as an agent worked. */
@@ -1147,6 +1151,22 @@ textarea.control {
    Menu & popover
    ========================================================================= */
 
+/* a long menu on a tablet (ContextMenu sheet): over the page, the same margin on every side */
+.menu-list.menu-sheet {
+  inset: var(--s-6);
+  width: auto;
+  max-width: none;
+  max-height: none;
+}
+.menu-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-menu);
+  background: var(--backdrop);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  animation: nb-fade var(--t-base) var(--ease);
+}
 .menu-list {
   position: fixed;
   z-index: var(--z-menu);
@@ -1609,7 +1629,8 @@ textarea.control {
 :root[data-layout='phone'] .header-right {
   gap: var(--s-1);
 }
-:root[data-layout='phone'] .conn.is-live {
+/* a plain "Live" takes no room on a phone; the signal bars do (net/ConnChip.tsx) */
+:root[data-layout='phone'] .conn.is-live:not(:has(.net-bars)) {
   display: none;
 }
 :root[data-layout='phone'] .page {
@@ -1704,4 +1725,62 @@ textarea.control {
 }
 .center-msg.full {
   min-height: 100%;
+}
+
+/* Files dragged from the computer over a place that takes them (lib/fileDrop.ts): a dashed
+   frame over it saying what a drop does there. The value of data-file-drop is that text. */
+.nb-term.is-file-over,
+.wb-terminal.is-file-over,
+.profile-signin-term.is-file-over,
+.wb-monaco.is-file-over,
+.orch-body.is-file-over,
+.orch-input.is-file-over,
+.wb-pane-orch.is-file-over {
+  position: relative;
+}
+[data-file-drop].is-file-over::after {
+  content: attr(data-file-drop);
+  position: absolute;
+  inset: var(--s-1);
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: var(--s-2);
+  border: 2px dashed var(--c-primary-300);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  text-align: center;
+  pointer-events: none;
+}
+
+/* the hub as a round avatar: the More menu */
+.menu-trigger.nb-avatar-btn {
+  display: inline-grid;
+  place-content: center;
+  width: 32px;
+  height: 32px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+}
+.nb-avatar {
+  display: inline-grid;
+  place-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--c-primary);
+  color: var(--text-on-primary);
+  font-size: 11px;
+  font-weight: var(--fw-semibold);
+}
+.menu-trigger.nb-avatar-btn:hover .nb-avatar,
+.menu-trigger.nb-avatar-btn[aria-expanded='true'] .nb-avatar {
+  box-shadow: 0 0 0 3px var(--surface-active);
 }

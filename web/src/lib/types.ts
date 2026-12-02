@@ -1,5 +1,6 @@
 // Typed models mirroring docs/API.md and docs/API-board.md. Field names are the exact JSON (camelCase) names.
 
+import type { ChatView } from '../chats/types';
 import type { OrchEvent } from '../orch/types';
 import type { StudioEvent } from '../studio/types';
 import type { Beat, Monitor } from '../uptime/api';
@@ -143,6 +144,19 @@ export interface HubUpdate {
   restartError?: string;
   /** The instances whose service runs this binary, this one too (self): an update restarts them all. */
   restarts?: { name: string; listen: string; service: string; self?: boolean }[];
+  /** The release the owner skipped for good (the update popup's "Skip this version"). */
+  skipped?: string;
+  /** "Skip for now": the popup stays away until then. */
+  remindAfter?: string;
+  /** Whether the popup asks now: a newer release is out, not skipped, not put off, not installing. */
+  remind?: boolean;
+}
+
+/** The owner's answer to the update popup (POST /api/hub/update/remind). */
+export interface UpdateReminder {
+  skipped?: string;
+  remindAfter?: string;
+  remind: boolean;
 }
 
 export type Me =
@@ -541,6 +555,10 @@ export interface Project {
   /** Absent: under All projects. */
   groupId?: string;
   tags?: string[];
+  /** The one badge it carries (ProjectBadge.id); absent when none. */
+  badgeId?: string;
+  /** The line under its name on the cover, set by hand; wins over the cover's own (cover.tagline). */
+  tagline?: string;
   /** What its agents' commands may do (docs/API-agents.md §27); absent = what each CLI does. */
   sandbox?: 'workspace' | 'offline';
   /** Set while archived (RFC 3339): its consoles are stopped, everything else is kept (API-board §1). */
@@ -556,6 +574,12 @@ export interface ProjectImage {
   assetId: string;
   source: 'upload' | 'ai';
   at: string;
+  /** A cover made with AI as a background. The card now sets the project's name over every cover (coverTitle). */
+  title?: boolean;
+  /** The short line under the name. */
+  tagline?: string;
+  /** A colour Create with AI picked, #RRGGBB. Kept, but no longer shown: every cover title is white. */
+  accent?: string;
 }
 
 /** What a bulk request does to each id (API-board §1, docs/API.md Machines). `delete` is permanent. */
@@ -601,6 +625,20 @@ export interface ProjectGroup {
   id: string;
   name: string;
   parentId?: string;
+  createdAt: string;
+}
+
+/** The colours a badge can have (API-board, project badges). */
+export type BadgeColor = 'red' | 'orange' | 'amber' | 'green' | 'teal' | 'blue' | 'violet' | 'pink' | 'gray';
+
+/** A short coloured label with an icon, shared by the projects that carry it: one per project. */
+export interface ProjectBadge {
+  id: string;
+  /** At most 12 characters; shown in capitals. */
+  name: string;
+  color: BadgeColor;
+  /** A name of the web's icon set; absent for none. */
+  icon?: string;
   createdAt: string;
 }
 
@@ -767,6 +805,11 @@ export interface Agent {
   available?: boolean;
   /** Turned off in Settings › Agents (settings.agents.disabled). */
   disabled?: boolean;
+  /**
+   * A NextCode agent (docs/API-agents.md §30): the hub drives this engine's CLI headless
+   * ("claude"), and its console is a chat instead of a terminal. Unset for terminal agents.
+   */
+  engine?: string;
 }
 
 export interface MachineAgents {
@@ -854,6 +897,8 @@ export interface SessionAgentFields {
   asleepAt?: string | null;
   keepAwake?: boolean;
   unsentDraft?: string;
+  /** The order the hub read its records in: of two of one console, the higher is the newer (docs/API.md, Sessions). */
+  rev?: number;
 }
 
 export interface Reply {
@@ -940,8 +985,13 @@ export interface Settings {
     lazyStart?: boolean;
     /** The agents of this many projects opened last stay awake when idle and start after a restart. */
     keepRecentProjects?: number;
+    /** A resumed chat is told what changed in its place since its last message (default on). */
+    resumeTellChanges?: boolean;
   };
-  notifications: { needsYou: boolean; finished: boolean; error: boolean; finishedMinSec: number };
+  /** host: This PC runs hot or out of memory (by settings.host). */
+  notifications: { needsYou: boolean; finished: boolean; error: boolean; finishedMinSec: number; host?: boolean };
+  /** Where This PC's readings turn amber (warn) and red (hot) (docs/API.md, Host resources). */
+  host?: { warnTempC: number; hotTempC: number; warnMemPct: number; hotMemPct: number };
   shortcuts: ShortcutMap;
   /** Phase 7 (docs/API-studio.md §12). */
   previews?: { auto: boolean; portRange: [number, number] };
@@ -959,12 +1009,44 @@ export interface Settings {
     effort?: string;
     /** agent id → API provider id for the consoles the lead starts. */
     providers?: Record<string, string>;
+    /** The language the lead writes to the owner in: "" follows the owner's messages, "id", "en". */
+    language?: string;
+    /** A mission's limits before the lead asks whether to go on (30 rounds, 4 hours). */
+    missionRounds?: number;
+    missionHours?: number;
   };
   usage?: { background: boolean; agents?: Record<string, boolean>; chime: { enabled: boolean; play: 'after100' | 'always'; sound: 'bell' | 'chime' | 'pop' | 'soft' } };
   runner?: { defaultAgent: 'claude' | 'codex' | string; /** hidden runs through this API provider; absent = the login */ provider?: string };
   git?: { commitWithRunner: boolean };
+  /** Choices of the web app every browser follows (docs/API-agents.md §11). */
+  ui?: { openProjectsIn: OpenProjectsIn };
+  /**
+   * How NextCode consoles start (docs/API-agents.md §30). Its login is its own profile
+   * (agents.profiles.<machine>.nextcode) and its model and effort agents.models.nextcode.
+   * `provider`: the API provider (ap_…) a console of its API engine ("nextcode-api") runs on
+   * when none is picked; empty or absent = none.
+   */
+  nextcode?: {
+    permissionMode: NextCodePermissionMode;
+    idleExitMin: number;
+    provider?: string;
+    /** What NextCode runs on, in its menu's order: its logins (pf_…) and API providers (ap_…). null = not chosen yet. */
+    accounts?: string[] | null;
+    /** What a new console starts on ("" = NextCode's default login), with its model and effort. */
+    account?: string;
+    model?: string;
+    effort?: string;
+    /** The ids of the hub's MCP servers NextCode gets, on every account; none by default. */
+    mcp?: string[];
+  };
   [key: string]: unknown;
 }
+
+/** The mode a NextCode console asks for permission in: default asks before edits and commands. */
+export type NextCodePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypassPermissions';
+
+/** Where opening a project goes: "" asks each time, else that view. */
+export type OpenProjectsIn = '' | 'board' | 'code';
 
 export type AttentionKind = 'needsYou' | 'finished' | 'error' | string;
 
@@ -1001,6 +1083,7 @@ export type HubEvent =
       devices: Device[] | null;
       projects?: Project[] | null;
       projectGroups?: ProjectGroup[] | null;
+      projectBadges?: ProjectBadge[] | null;
     }
   | { type: 'session'; session: Session }
   | { type: 'removed'; id: string }
@@ -1011,6 +1094,7 @@ export type HubEvent =
   | { type: 'project'; project: Project }
   | { type: 'projectRemoved'; id: string }
   | { type: 'projectGroups'; groups: ProjectGroup[] | null }
+  | { type: 'projectBadges'; badges: ProjectBadge[] | null }
   /** After a bulk request: fetch the lists again. */
   | { type: 'projects' }
   | { type: 'machines' }
@@ -1022,12 +1106,36 @@ export type HubEvent =
   /** A project's uptime settings changed: fetch them again (they hold the webhook, so the event does not). */
   | { type: 'uptimeSettings'; projectId: string }
   | { type: 'vaultChanged'; rev: number; vaultId: string }
+  /** This PC's reading, every 5 s while a page is open (docs/API.md, Host resources). */
+  | { type: 'host'; host: HostSnapshot }
   | { type: 'credentialRequest'; id: string; state: string }
+  // the database browser (docs/API-db.md)
+  | { type: 'db'; connection: import('../db/types').Connection; status: import('../db/types').Status }
+  | { type: 'dbRemoved'; id: string; projectId: string }
+  | { type: 'dbStatus'; id: string; status: import('../db/types').Status }
+  | { type: 'dbSchema'; id: string }
+  | { type: 'dbQueries'; projectId: string }
+  | { type: 'dbRequest'; id: string; state: string; connectionId: string }
+  | {
+      type: 'dbAgentCall';
+      run: string;
+      connectionId: string;
+      sql: string;
+      ms: number;
+      error?: string;
+      columns?: import('../db/types').ResultColumn[];
+      rows?: import('../db/types').Cell[][];
+      total?: number;
+      affected?: number;
+    }
+  | { type: 'dbChat'; run: string; connectionId: string; text?: string; error?: string }
   | { type: 'passkeyRequest'; id?: string }
   | { type: 'settings'; settings: Settings }
   | { type: 'agents' }
   | { type: 'profile'; profile: Profile }
   | { type: 'profileRemoved'; id: string }
+  /** An agent chat was recorded or changed (chats/store.ts). */
+  | { type: 'chat'; chat: ChatView }
   | OrchEvent
   | StudioEvent;
 
@@ -1044,4 +1152,69 @@ export interface SessionStatusFrame {
   foreground?: 'agent' | 'shell' | 'unknown';
   job?: string;
   active?: boolean;
+}
+
+// ---- This PC's resources (docs/API.md, Host resources) ----
+
+export type HostLevel = 'ok' | 'warn' | 'hot';
+
+export interface HostTemp {
+  kind: 'cpu' | 'gpu' | 'disk' | 'board' | 'other';
+  label: string;
+  c: number;
+  sensor: string;
+}
+
+/** A graphics card; what its driver does not tell is null. */
+export interface HostGPU {
+  name: string;
+  vendor: 'intel' | 'amd' | 'nvidia' | 'other';
+  driver: string;
+  busy: number | null;
+  tempC: number | null;
+  powerW: number | null;
+  vramUsed: number | null;
+  vramTotal: number | null;
+}
+
+/** What one console's processes use together; "hub" is NextBoard itself. */
+export interface HostConsole {
+  sessionId: string;
+  cpu: number;
+  rss: number;
+  procs: number;
+  handle: string;
+  name: string;
+  agent: string;
+  projectId: string;
+  projectName: string;
+  workspaceId: string;
+}
+
+export interface HostSnapshot {
+  at: string;
+  /** false: the hub cannot read this system (only Linux yet). */
+  supported: boolean;
+  os: string;
+  hostname: string;
+  uptimeSec: number;
+  cpu: { model: string; threads: number; percent: number; cores: number[] | null; load: [number, number, number] };
+  memory: { total: number; used: number; available: number; cached: number; swapTotal: number; swapUsed: number };
+  gpus: HostGPU[] | null;
+  temps: HostTemp[] | null;
+  disks: { path: string; used: number; total: number }[] | null;
+  hottest: HostTemp | null;
+  level: HostLevel | '';
+  why: string;
+  /** Only in the details (GET /api/host/resources). */
+  consoles?: HostConsole[] | null;
+}
+
+/** One point of the last hour, every 15 s. */
+export interface HostPoint {
+  at: number;
+  cpu: number;
+  mem: number;
+  gpu: number | null;
+  temp: number | null;
 }

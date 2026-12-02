@@ -3,7 +3,7 @@
 // several to act on at once (§3.18). Arrow keys move between projects, Enter opens, Delete asks
 // to remove; Ctrl/⌘+O adds a project.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { api, errorMessage } from '../api';
 import { machineStatus } from '../board/sessionStatus';
 import { AppHeader } from '../components/AppHeader';
@@ -21,17 +21,18 @@ import { ArchivedList } from '../home/ArchivedList';
 import { AddProjectDialog } from '../home/AddProjectDialog';
 import { DeleteGroupDialog, DeleteGroupsDialog, GroupDialog } from '../home/GroupDialogs';
 import { GroupList } from '../home/GroupList';
+import { badgeSections, BadgeMark, sortByBadge } from '../home/badges';
 import { allTags, flatGroups, groupPath, groupTree, hasTag, useCollapsedGroups, withProjects, type GroupNode } from '../home/groups';
 import { openProject, ProjectCard } from '../home/ProjectCard';
 import { RemoveDialog, restoreProjects } from '../home/RemoveDialog';
 import type { RemoveChoice } from '../home/remove';
 import type { Project, ProjectGroup } from '../lib/types';
 import { isActive } from '../agents/state';
-import { store, useArchivedProjects, useMachines, useProjectGroups, useProjects, useProjectsReady, useRunningSessions } from '../store';
+import { store, useArchivedProjects, useMachines, useProjectBadges, useProjectGroups, useProjects, useProjectsReady, useRunningCount } from '../store';
 
 type HomeView = 'grid' | 'list';
-type HomeSort = 'recent' | 'name';
-type HomeBy = 'host' | 'group';
+type HomeSort = 'recent' | 'name' | 'badge';
+type HomeBy = 'host' | 'group' | 'badge';
 /** Which list the page shows: the active projects, the archived ones, or the groups. */
 type HomeTab = 'active' | 'archived' | 'groups';
 
@@ -42,11 +43,13 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 function savedBy(): HomeBy | null {
   const v = prefs.get('home.by');
-  return v === 'host' || v === 'group' ? v : null;
+  return v === 'host' || v === 'group' || v === 'badge' ? v : null;
 }
 
 interface GroupSectionProps {
   node: GroupNode;
+  /** The names of the groups it is in, from the top: its heading says where it is. */
+  path: string[];
   collapsed: Set<string>;
   onToggle: (id: string) => void;
   /** A filter is on: everything that matched stays open and nothing is empty. */
@@ -57,19 +60,42 @@ interface GroupSectionProps {
   onDelete: (g: ProjectGroup) => void;
 }
 
-function GroupSection({ node, collapsed, onToggle, filtering, renderProjects, onSubgroup, onEdit, onDelete }: GroupSectionProps) {
+/**
+ * A group of the Group arrangement (DESIGN.md §3.11): every depth on the one grid of cards, its
+ * heading saying where it is (Acme / Web / Mobile), then its counts.
+ */
+function GroupSection({ node, path, collapsed, onToggle, filtering, renderProjects, onSubgroup, onEdit, onDelete }: GroupSectionProps) {
   const g = node.group;
   const open = filtering || !collapsed.has(g.id);
   const Title = `h${Math.min(node.depth + 2, 6)}` as 'h2';
   const empty = !node.projects.length && !node.children.length;
+  const subs = node.children.length;
   return (
-    <section className="home-group" aria-labelledby={`grp-${g.id}`}>
+    <section className={`home-group is-tree ${path.length ? 'is-sub' : ''}`} aria-labelledby={`grp-${g.id}`}>
       <Title className="home-group-title" id={`grp-${g.id}`}>
         <button type="button" className="home-group-toggle" aria-expanded={open} disabled={filtering} onClick={() => onToggle(g.id)}>
           <Icon name={open ? 'chevronDown' : 'chevronRight'} />
-          <span className="truncate">{g.name}</span>
+          <span className="home-group-icon" aria-hidden="true">
+            <Icon name="folder" />
+          </span>
+          <span className="home-group-where">
+            {path.length > 0 && (
+              // the nesting is the sections' own; the path is for the eye
+              <span className="home-group-path" aria-hidden="true">
+                {path.map((name, i) => (
+                  <Fragment key={i}>
+                    <span className="truncate">{name}</span>
+                    <span className="home-group-sep">/</span>
+                  </Fragment>
+                ))}
+              </span>
+            )}
+            <span className="home-group-name truncate">{g.name}</span>
+          </span>
         </button>
-        <span className="home-group-count">{plural(node.total, 'project')}</span>
+        <span className="home-group-rule" aria-hidden="true" />
+        <span className="home-group-pill">{plural(node.total, 'project')}</span>
+        {subs > 0 && <span className="home-group-pill is-subs">{plural(subs, 'sub-group')}</span>}
         <Menu
           label={`Actions for group ${g.name}`}
           items={[
@@ -85,7 +111,7 @@ function GroupSection({ node, collapsed, onToggle, filtering, renderProjects, on
           {node.projects.length > 0 && renderProjects(node.projects)}
           {empty && <p className="home-group-note">No projects here yet. A project’s menu moves it into a group.</p>}
           {node.children.map((c) => (
-            <GroupSection key={c.group.id} node={c} collapsed={collapsed} onToggle={onToggle} filtering={filtering} renderProjects={renderProjects} onSubgroup={onSubgroup} onEdit={onEdit} onDelete={onDelete} />
+            <GroupSection key={c.group.id} node={c} path={[...path, g.name]} collapsed={collapsed} onToggle={onToggle} filtering={filtering} renderProjects={renderProjects} onSubgroup={onSubgroup} onEdit={onEdit} onDelete={onDelete} />
           ))}
         </>
       )}
@@ -110,7 +136,10 @@ export function HomePage() {
   const [query, setQuery] = useState('');
   const [tag, setTag] = useState('');
   const [view, setView] = useState<HomeView>(() => (prefs.get('home.view') === 'list' ? 'list' : 'grid'));
-  const [sort, setSort] = useState<HomeSort>(() => (prefs.get('home.sort') === 'name' ? 'name' : 'recent'));
+  const [chosenSort, setSort] = useState<HomeSort>(() => {
+    const v = prefs.get('home.sort');
+    return v === 'name' || v === 'badge' ? v : 'recent';
+  });
   const [chosenBy, setChosenBy] = useState<HomeBy | null>(savedBy);
   const [collapsed, toggleGroup] = useCollapsedGroups();
   const [newGroup, setNewGroup] = useState<{ parentId?: string } | null>(null);
@@ -150,7 +179,11 @@ export function HomePage() {
   }, []);
 
   // until a choice is made, groups are the view as soon as there are any
-  const by: HomeBy = chosenBy ?? (groupList.length ? 'group' : 'host');
+  const badgeList = useProjectBadges();
+  const badgeById = useMemo(() => Object.fromEntries(badgeList.map((b) => [b.id, b])), [badgeList]);
+  // by badge needs a badge: with none left, the view is what it would be without
+  const by: HomeBy = (chosenBy === 'badge' && !badgeList.length ? null : chosenBy) ?? (groupList.length ? 'group' : 'host');
+  const sort: HomeSort = chosenSort === 'badge' && (!badgeList.length || by === 'badge') ? 'name' : chosenSort;
   const tags = useMemo(() => allTags(projects), [projects]);
   // a tag that is no longer on any project filters nothing
   const activeTag = tags.some((t) => t.tag.toLowerCase() === tag.toLowerCase()) ? tag : '';
@@ -159,10 +192,12 @@ export function HomePage() {
 
   const shown = useMemo(() => {
     // useProjects already gives the most recently opened first
-    const list = projects.filter((p) => (!activeTag || hasTag(p, activeTag)) && (!needle || [p.name, ...partWords(p), groupPath(groupList, p.groupId), ...(p.tags ?? [])].some((s) => s.toLowerCase().includes(needle))));
-    if (sort === 'name') list.sort((a, b) => a.name.localeCompare(b.name));
-    return list;
-  }, [projects, groupList, needle, activeTag, sort]);
+    const list = projects.filter((p) => (!activeTag || hasTag(p, activeTag)) && (!needle || [p.name, ...partWords(p), groupPath(groupList, p.groupId), (p.badgeId && badgeById[p.badgeId]?.name) || '', ...(p.tags ?? [])].some((s) => s.toLowerCase().includes(needle))));
+    if (sort === 'name' || sort === 'badge') list.sort((a, b) => a.name.localeCompare(b.name));
+    return sort === 'badge' ? sortByBadge(list, badgeById) : list;
+  }, [projects, groupList, needle, activeTag, sort, badgeById]);
+
+  const badgeGroups = useMemo(() => badgeSections(shown, badgeList), [shown, badgeList]);
 
   const hosts = useMemo(() => {
     const order = new Map(machines.map((m, i) => [m.id, i]));
@@ -206,9 +241,10 @@ export function HomePage() {
     }
     const all = shown.map((p) => p.id);
     if (by === 'host') return { order: [...new Set(hosts.flatMap(([, list]) => list.map((p) => p.id)))], present: all };
+    if (by === 'badge') return { order: badgeGroups.flatMap((g) => g.projects.map((p) => p.id)), present: all };
     const walk = (n: GroupNode): string[] => (filtering || !collapsed.has(n.group.id) ? [...n.projects.map((p) => p.id), ...n.children.flatMap(walk)] : []);
     return { order: [...tree.roots.flatMap(walk), ...tree.loose.map((p) => p.id)], present: all };
-  }, [tab, archivedShown, groupRows, shown, by, hosts, tree, filtering, collapsed]);
+  }, [tab, archivedShown, groupRows, shown, by, hosts, badgeGroups, tree, filtering, collapsed]);
   const select = useSelectMode(order, present);
 
   const changeTab = (t: HomeTab) => {
@@ -222,7 +258,8 @@ export function HomePage() {
   }, [tab, archived.length, groupList.length, select.on]);
 
   const mostRecent = projects[0]?.id;
-  const activeConsoles = useRunningSessions().filter(isActive).length;
+  // a count, not the list: the page does not render again for every busy agent's session event
+  const activeConsoles = useRunningCount(isActive);
   const machineCount = new Set(projects.flatMap(machinesOf)).size;
 
   const changeView = (v: HomeView) => {
@@ -346,7 +383,7 @@ export function HomePage() {
           active={p.id === mostRecent}
           // only a machine known to be away: the list can load before the machines do
           offline={!!st && st.color !== 'success'}
-          place={by === 'group' ? { icon: machineIcon(p.machineId), label: m?.name ?? p.machineId, title: `On ${m?.name ?? p.machineId}` } : path ? { icon: 'layers', label: path.split(' / ').pop() ?? path, title: `In ${path}` } : undefined}
+          place={by !== 'host' ? { icon: machineIcon(p.machineId), label: m?.name ?? p.machineId, title: `On ${m?.name ?? p.machineId}` } : path ? { icon: 'layers', label: path.split(' / ').pop() ?? path, title: `In ${path}` } : undefined}
           activeTag={activeTag}
           onTag={(t) => setTag(t.toLowerCase() === activeTag.toLowerCase() ? '' : t)}
           removeRequested={removeId === p.id && (!machineId || machinesOf(p)[0] === machineId)}
@@ -504,6 +541,7 @@ export function HomePage() {
               options={[
                 { value: 'host', label: 'Host', icon: 'server', title: 'By the machine each project is on' },
                 { value: 'group', label: 'Group', icon: 'layers', title: 'By your groups' },
+                ...(badgeList.length ? [{ value: 'badge' as const, label: 'Badge', icon: 'bookmark' as const, title: 'By badge; those without one last' }] : []),
               ]}
             />
             <SegmentedControl<HomeSort>
@@ -514,6 +552,7 @@ export function HomePage() {
               options={[
                 { value: 'recent', label: 'Recent', title: 'Most recently opened first' },
                 { value: 'name', label: 'Name', title: 'A to Z' },
+                ...(badgeList.length && by !== 'badge' ? [{ value: 'badge' as const, label: 'Badge', title: 'By badge, A to Z; those without one last' }] : []),
               ]}
             />
             <SegmentedControl<HomeView>
@@ -575,12 +614,34 @@ export function HomePage() {
               );
             })}
 
+          {by === 'badge' &&
+            badgeGroups.map((g) => (
+              <section key={g.badge?.id ?? 'none'} className="home-group" aria-labelledby={`badge-${g.badge?.id ?? 'none'}`}>
+                <h2 className="home-group-title" id={`badge-${g.badge?.id ?? 'none'}`}>
+                  {g.badge ? (
+                    <>
+                      <BadgeMark badge={g.badge} />
+                      <span className="sr-only">{g.badge.name}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="bookmark" />
+                      No badge
+                    </>
+                  )}
+                  <span className="home-group-count">{plural(g.projects.length, 'project')}</span>
+                </h2>
+                {renderProjects(g.projects)}
+              </section>
+            ))}
+
           {by === 'group' && (
             <>
               {tree.roots.map((n) => (
                 <GroupSection
                   key={n.group.id}
                   node={n}
+                  path={[]}
                   collapsed={collapsed}
                   onToggle={toggleGroup}
                   filtering={filtering}
@@ -591,11 +652,16 @@ export function HomePage() {
                 />
               ))}
               {tree.loose.length > 0 && (
-                <section className="home-group" aria-labelledby="grp-loose">
+                <section className="home-group is-tree is-loose" aria-labelledby="grp-loose">
                   <h2 className="home-group-title" id="grp-loose">
-                    <Icon name="folder" />
-                    All projects
-                    <span className="home-group-count">{plural(tree.loose.length, 'project')}</span>
+                    <span className="home-group-icon" aria-hidden="true">
+                      <Icon name="folder" />
+                    </span>
+                    <span className="home-group-name">All projects</span>
+                    <span className="home-group-rule" aria-hidden="true" />
+                    <span className="home-group-pill">{plural(tree.loose.length, 'project')}</span>
+                    {/* no menu here: its room, so that the counts line up with the groups' */}
+                    <span className="home-group-menu-room" aria-hidden="true" />
                   </h2>
                   {renderProjects(tree.loose)}
                 </section>

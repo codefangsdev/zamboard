@@ -12,7 +12,12 @@ const PATHS = {
   arrowDown: 'M12 5v14M19 12l-7 7-7-7',
   home: 'M3 11.5 12 4l9 7.5M5 10v10h5v-6h4v6h5V10',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
+  moreVertical: 'M12 5h.01M12 12h.01M12 19h.01',
+  settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
   info: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01',
+  help: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01',
+  skip: 'M5 4l10 8-10 8V4zM19 5v14',
+  again: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
   close: 'M18 6 6 18M6 6l12 12',
   check: 'M20 6 9 17l-5-5',
   alert: 'M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01',
@@ -63,6 +68,7 @@ const PATHS = {
   calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4',
   activity: 'M3 12h4l3 8 4-16 3 8h4',
   table: 'M4 5h16v14H4zM4 10h16M4 15h16M10 5v14',
+  database: 'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
   fileCode: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M10 13l-2 2 2 2M14 13l2 2-2 2',
   history: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2',
   undo: 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11',
@@ -131,6 +137,8 @@ const PATHS = {
   loop: 'M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3',
   brain: 'M9.5 2A2.5 2.5 0 0 0 7 4.5v.1A3 3 0 0 0 4.6 9 3 3 0 0 0 5 14.6V15a3 3 0 0 0 4.5 2.6V20a2 2 0 0 0 2.5 2M14.5 2A2.5 2.5 0 0 1 17 4.5v.1A3 3 0 0 1 19.4 9a3 3 0 0 1-.4 5.6V15a3 3 0 0 1-4.5 2.6V20a2 2 0 0 1-2.5 2M12 4v16',
   layout: 'M3 3h18v18H3zM3 9h18M9 21V9',
+  splitRight: 'M3 3h18v18H3zM12 3v18',
+  splitDown: 'M3 3h18v18H3zM3 12h18',
   handoff: 'M4 12h11M11 6l6 6-6 6M20 4v16',
   forward: 'M15 17l5-5-5-5M4 18v-2a4 4 0 0 1 4-4h12',
   wire: 'M5 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM19 16a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM7 10c4 0 6 4 10 4',
@@ -189,4 +197,9 @@ export function Icon({ name, label, ...rest }: IconProps) {
       <path d={PATHS[name]} />
     </svg>
   );
+}
+
+/** The same icon as markup, decorative, for HTML that is not drawn by React (rendered Markdown). */
+export function iconMarkup(name: IconName): string {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${PATHS[name]}"/></svg>`;
 }

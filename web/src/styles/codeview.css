@@ -1,0 +1,522 @@
+/*
+ * Code view (DESIGN.md §3.19): opening a project (the "Open <project>" dialog), the page's top bar,
+ * the project switcher of an editor, and the phone layout with its bottom navigation.
+ */
+
+/* ---- "Open <project>": Board view or Code view ---- */
+.oc-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+}
+.oc-form > p {
+  margin: 0;
+}
+.oc-views {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+@media (max-width: 559px) {
+  .oc-views {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.oc-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  min-width: 0;
+  padding: var(--s-3);
+  border: var(--hairline) solid var(--glass-border);
+  border-radius: var(--r-lg);
+  background: var(--surface-input);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease);
+}
+.oc-view:hover {
+  border-color: var(--glass-border-strong);
+  background: var(--surface-hover);
+}
+.oc-view[aria-checked='true'] {
+  border-color: var(--c-primary);
+  background: var(--selected-bg);
+}
+.oc-view:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+.oc-pic {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.oc-pic-bg {
+  fill: var(--surface-solid);
+  stroke: var(--glass-border);
+}
+.oc-pic-card {
+  fill: var(--surface-active);
+  stroke: var(--glass-border-strong);
+}
+.oc-pic-dash {
+  fill: none;
+  stroke: var(--glass-border-strong);
+  stroke-dasharray: 4 3;
+}
+.oc-pic-bar,
+.oc-pic-term {
+  fill: var(--glass-border-strong);
+}
+.oc-pic-side,
+.oc-pic-panel {
+  fill: var(--surface-hover);
+}
+.oc-pic-line {
+  fill: var(--text-3);
+}
+.oc-view-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+.oc-view-head > svg {
+  flex: 0 0 auto;
+  width: var(--size-icon);
+  height: var(--size-icon);
+}
+.oc-view-check {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-content: center;
+  width: var(--size-check);
+  height: var(--size-check);
+  margin-left: auto;
+  border: var(--hairline) solid var(--glass-border-strong);
+  border-radius: calc(var(--r-sm) / 2);
+}
+.oc-view[aria-checked='true'] .oc-view-check {
+  border-color: var(--c-primary);
+  background: var(--c-primary);
+  color: var(--text-on-primary);
+}
+.oc-view-check svg {
+  width: 12px;
+  height: 12px;
+}
+.oc-view-text {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  line-height: var(--lh-body);
+}
+.oc-remember .check {
+  color: var(--text);
+}
+.oc-remember-hint {
+  margin: 0 0 0 calc(var(--size-check) + var(--s-2));
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+/* a phone: the pictures would push the choice off the sheet */
+:root[data-layout='phone'] .oc-pic {
+  display: none;
+}
+
+/* ---- the project switcher of an editor ---- */
+.editor-switch-meta {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-weight: var(--fw-regular);
+  font-size: var(--fs-xs);
+}
+/* ---- the page ---- */
+body:has(.page-code)::before {
+  display: none;
+}
+.page.page-code {
+  height: 100%;
+  height: 100dvh;
+  padding-top: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* its bottom navigation is in the page's flow, not fixed over it */
+:root[data-layout='phone'] .page.page-code {
+  padding-bottom: 0;
+}
+/* so nothing fixed sits above a tab bar there: the key bar goes to the bottom edge, below the
+   navigation the page lifts out of its way (the app's own tab bar is fixed, this one is not) */
+:root[data-layout='phone']:not([data-keyboard]):has(.page-code .tab-bar) {
+  --shell-bottom: var(--safe-b);
+}
+/* the key bar over the keyboard takes the bottom: the editor and terminals end above it, so the
+   line being typed stays in sight (and above the keyboard where it lies over the page) */
+:root[data-keybar] .page.page-code,
+:root[data-layout='phone'][data-keybar] .page.page-code {
+  padding-bottom: calc(var(--kb-offset, 0px) + var(--keybar-h) + var(--s-1));
+}
+.page-code > .wb {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.page-code > .board-status {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+/* ---- top bar ---- */
+.cv-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+  height: 44px;
+  padding: 0 var(--s-2);
+  background: var(--wb-bar);
+  border-bottom: var(--hairline) solid var(--wb-line);
+}
+.cv-bar .spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.cv-brand {
+  flex: 0 0 auto;
+  display: inline-flex;
+  border-radius: var(--r-md);
+}
+.cv-brand .brand-mark {
+  width: 28px;
+  height: 28px;
+}
+.cv-switch {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 30px;
+}
+.cv-views {
+  flex: 0 0 auto;
+  padding: 2px;
+}
+.cv-views .segmented-item {
+  min-height: 24px;
+}
+.cv-quick.wb-command-center {
+  flex: 0 1 460px;
+  margin-left: var(--s-2);
+}
+.cv-tools,
+.cv-pills {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+}
+.cv-pills {
+  gap: var(--s-2);
+}
+/* a finger: the bar's controls are 40 high (DESIGN.md §4) */
+:root[data-input='touch'] .cv-bar:not(.is-phone) {
+  height: 52px;
+}
+:root[data-input='touch'] .cv-switch {
+  height: var(--h-control-sm);
+}
+/* a tablet: the bar keeps the switcher, the views, Go to file as an icon and the toggles */
+@media (max-width: 1099px) {
+  .cv-quick.wb-command-center {
+    flex: 0 0 auto;
+    margin-left: 0;
+  }
+  .cv-quick.wb-command-center > :not(svg) {
+    display: none;
+  }
+  .cv-bar .usage-pill {
+    display: none;
+  }
+}
+@media (max-width: 799px) {
+  .cv-views-label {
+    display: none;
+  }
+  .cv-pills .conn {
+    display: none;
+  }
+}
+/* a phone: switcher, Board | Code and ⋯ on one row below the status bar */
+.cv-bar.is-phone {
+  height: calc(48px + var(--safe-t));
+  padding: var(--safe-t) calc(var(--s-2) + var(--safe-r)) 0 calc(var(--s-2) + var(--safe-l));
+}
+.cv-bar.is-phone .cv-views-label {
+  display: inline;
+}
+
+/* ---- activity bar: the tools after Ask ---- */
+.wb-activity-sep {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 1px;
+  margin: var(--s-1) 0;
+  background: var(--wb-line);
+}
+
+/* ---- phone: one view at a time, bottom navigation (CodePhone.tsx) ---- */
+.wb.is-phone .wb-side {
+  position: static;
+  flex: 1 1 auto;
+  width: auto !important;
+  box-shadow: none;
+  border-right: 0;
+}
+.wb.is-phone-files .wb-center {
+  display: none;
+}
+.wb.is-phone:not(.is-phone-files) .wb-activity {
+  display: none;
+}
+.wb.is-phone-terminal .wb-center > :not(.wb-panel-wrap) {
+  display: none;
+}
+.wb.is-phone-terminal .wb-panel-wrap {
+  flex: 1 1 auto;
+  max-height: none;
+  height: auto;
+}
+.wb.is-phone .wb-activity {
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.cv-phone-nav.tab-bar {
+  position: static;
+  flex: 0 0 auto;
+  z-index: auto;
+  background: var(--wb-bar);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-top: var(--hairline) solid var(--wb-line);
+}
+.cv-phone-nav .tab-bar-icon {
+  width: 48px;
+}
+
+/* Lead and Agents as sheets */
+.modal.cv-sheet {
+  height: min(80dvh, 760px);
+}
+.modal.cv-sheet .modal-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.cv-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+/* ---- the top bar on the backdrop (islands design, DESIGN.md §3.19) ---- */
+.page-code .cv-bar:not(.is-phone) {
+  height: 48px;
+  padding: 0 var(--s-3);
+  gap: var(--s-1);
+  background: transparent;
+  border-bottom-color: transparent;
+}
+.cv-bar .cv-quick.wb-command-center {
+  flex: 0 1 440px;
+  height: 32px;
+  margin: 0;
+  border-radius: var(--r-md);
+}
+.cv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 200px;
+  height: 32px;
+  padding: 0 var(--s-2);
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cv-chip:hover {
+  background: var(--surface-hover);
+}
+.cv-chip > svg {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+}
+.cv-chip > svg.chev {
+  width: 12px;
+  height: 12px;
+}
+.cv-chip-sub {
+  color: var(--text-3);
+  font-weight: var(--fw-regular);
+}
+.cv-run {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 2px 0 3px;
+  border: var(--hairline) solid var(--tile-border);
+  border-radius: var(--r-pill);
+  background: var(--surface-hover);
+}
+/* Run task, Run and Debug as one pill: the status pills' height, edge and type */
+.cv-run .cv-chip {
+  height: 22px;
+  padding: 0 var(--s-2) 0 6px;
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+.cv-run .cv-chip:hover {
+  background: var(--surface-active);
+  color: var(--text);
+}
+.cv-run .cv-chip > svg {
+  width: 13px;
+  height: 13px;
+}
+.cv-run-sep {
+  flex: 0 0 auto;
+  width: var(--hairline);
+  height: 14px;
+  background: var(--tile-border);
+}
+.cv-run .btn.cv-play,
+.cv-run .btn.cv-debug {
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: var(--r-pill);
+}
+.cv-run .btn.cv-play svg,
+.cv-run .btn.cv-debug svg {
+  width: 13px;
+  height: 13px;
+}
+.cv-run .btn.cv-play {
+  color: var(--tint-success-text);
+}
+.cv-run .btn.cv-debug {
+  color: var(--text-2);
+}
+.cv-run .btn.cv-play:hover,
+.cv-run .btn.cv-debug:hover {
+  background: var(--surface-active);
+}
+.cv-switch .editor-switch-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  font-size: 9px;
+}
+@media (max-width: 1099px) {
+  .cv-run .cv-chip,
+  .cv-run-sep,
+  .cv-branch {
+    display: none;
+  }
+}
+
+/* ---- the top bar's controls, as the islands design draws them ---- */
+/* the project: a chip, no box; its icon, its name, the parts */
+.page-code .cv-bar:not(.is-phone) .cv-switch.project-switch {
+  height: 32px;
+  padding: 0 var(--s-2) 0 6px;
+  border-color: transparent;
+  background: transparent;
+  font-weight: var(--fw-medium);
+}
+.page-code .cv-bar:not(.is-phone) .cv-switch.project-switch:hover {
+  background: var(--surface-hover);
+  border-color: transparent;
+}
+/* Board | Code: a pill track, the current view raised */
+.page-code .cv-bar:not(.is-phone) .cv-views {
+  margin-left: var(--s-1);
+  padding: 2px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--surface-hover);
+}
+.page-code .cv-bar:not(.is-phone) .cv-views .segmented-item {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-weight: var(--fw-regular);
+}
+.page-code .cv-bar:not(.is-phone) .cv-views .segmented-item[aria-current='page'] {
+  background: var(--code-bg);
+  color: var(--text);
+  box-shadow:
+    var(--raise-shadow),
+    0 0 0 var(--hairline) var(--tile-border);
+}
+/* Go to file: a field with its key in a small box */
+.cv-bar .cv-quick.wb-command-center {
+  background: var(--surface-hover);
+  border-color: var(--tile-border);
+}
+.cv-bar .cv-quick.wb-command-center kbd {
+  padding: 1px 6px;
+  border: var(--hairline) solid var(--tile-border);
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-3);
+}
+/* the pills: one height, Live as a pill like the rest */
+.page-code .cv-bar:not(.is-phone) .cv-pills {
+  gap: 6px;
+}
+.page-code .cv-bar:not(.is-phone) .cv-pills > * {
+  height: 28px;
+  font-size: var(--fs-xs);
+}
+.page-code .cv-bar:not(.is-phone) .cv-pills .conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 11px;
+  border: var(--hairline) solid var(--tile-border);
+  border-radius: var(--r-pill);
+  background: var(--surface-hover);
+}
+.page-code .cv-bar:not(.is-phone) .cv-icon {
+  color: var(--text-2);
+}
+.cv-bar .cv-run + .btn,
+.cv-bar .cv-run {
+  margin-right: var(--s-1);
+}

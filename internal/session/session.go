@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"sync"
+	"sync/atomic"
 
 	"github.com/azamrizki/nextboard/internal/agent"
 	"github.com/azamrizki/nextboard/internal/agentstate"
 	"github.com/azamrizki/nextboard/internal/machine"
 	"github.com/azamrizki/nextboard/internal/marker"
+	"github.com/azamrizki/nextboard/internal/nextcode"
 	"github.com/azamrizki/nextboard/internal/screen"
 	"github.com/azamrizki/nextboard/internal/store"
 	"github.com/azamrizki/nextboard/internal/transcript"
@@ -179,6 +181,25 @@ type Info struct {
 	Active bool   `json:"active"`
 	// UnsentDraft is what was typed before the console slept and could not be typed back.
 	UnsentDraft string `json:"unsentDraft,omitempty"`
+	// Rev numbers the records of every console in the order they were read: of two records
+	// of one console, the one with the higher Rev is the newer (docs/API.md, Sessions). A reply to
+	// a request can reach a view after an event about a later change, as when a NextCode
+	// console is ready before the reply that made it goes out.
+	Rev int64 `json:"rev"`
+}
+
+// lastRev is the Rev of the last record read. The clock's microseconds, or one more than the
+// last when two come in the same one: a hub started again goes on above what it gave before.
+var lastRev atomic.Int64
+
+func nextRev() int64 {
+	for {
+		last := lastRev.Load()
+		n := max(time.Now().UnixMicro(), last+1)
+		if lastRev.CompareAndSwap(last, n) {
+			return n
+		}
+	}
 }
 
 // StatusMsg is pushed to terminal subscribers when status changes.
@@ -194,10 +215,18 @@ type StatusMsg struct {
 	Active        bool       `json:"active"`
 }
 
-// Msg is one item on a subscriber channel: output bytes or a status change.
+// SizeMsg is the terminal's size after a change: every view sets its screen to it, so what the
+// program draws for that size shows right in each, however big the view is.
+type SizeMsg struct {
+	Cols uint16
+	Rows uint16
+}
+
+// Msg is one item on a subscriber channel: output bytes, a status change or a new size.
 type Msg struct {
 	Data   []byte
 	Status *StatusMsg
+	Size   *SizeMsg
 }
 
 // Sub is a terminal subscriber (one WebSocket). C is closed when the
@@ -210,6 +239,11 @@ type Sub struct {
 	// sum: those still in C are the last len(C) of them (one sender, under the session's lock).
 	sizes  []int
 	queued int
+
+	// the size its view would take (0 until it says) and when it was last typed into or
+	// focused: the view last used decides the terminal's size (the session's lock)
+	wantCols, wantRows uint16
+	used               time.Time
 }
 
 func (s *Sub) close() { s.once.Do(func() { close(s.C) }) }
@@ -262,20 +296,25 @@ type Session struct {
 	busy     bool
 	// What runs in the foreground of a shell console ("" at its prompt). jobKnown says
 	// the hub can tell: an SSH shell without tmux has no pid to ask about.
-	job        string
-	jobKnown   bool
-	jobAt      time.Time
-	jobBusy    bool // a check is on its way
-	panePid    int  // the tmux pane of an SSH shell
+	job      string
+	jobKnown bool
+	jobAt    time.Time
+	jobBusy  bool // a check is on its way
+	panePid  int  // the tmux pane of an SSH shell
+	// scrollBy: wheel lines not sent to its tmux yet; scrolling: one Scroll is sending them
+	scrollBy   int
+	scrolling  bool
 	startedAt  time.Time
 	lastOutput time.Time
 	ring       *Ring
 	subs       map[*Sub]struct{}
-	cur        *run
-	gen        int
-	killing    bool
-	deleted    bool
-	dirty      bool // scrollback changed since last flush
+	// driver is the subscriber whose view decides the terminal's size (SubResize, Activate)
+	driver  *Sub
+	cur     *run
+	gen     int
+	killing bool
+	deleted bool
+	dirty   bool // scrollback changed since last flush
 	// ringOff: the scrollback is only in its file (parkRingLocked); ring is empty until
 	// ringLocked reads it back.
 	ringOff bool
@@ -324,6 +363,11 @@ type Session struct {
 	// modelScan is how far syncModel has read the transcript (modelMu).
 	modelMu   sync.Mutex
 	modelScan transcript.ModelScan
+
+	// nc drives a NextCode console's CLI (nextcode.go); nil for a terminal console.
+	nc *nextcode.Driver
+	// handOver: the next launch moves the chat to another account (SwitchChatAccount).
+	handOver bool
 }
 
 func newSession(m *Manager, spec Spec) *Session {
@@ -372,7 +416,7 @@ func (s *Session) infoLocked() Info {
 		Spec: s.spec, Status: s.status, ExitCode: s.exitCode, Busy: s.busy,
 		StartedAt: s.startedAt, LastOutputAt: s.lastOutput, Error: s.errMsg,
 		Snapshot: s.eng.Snapshot(), ResumeOffer: s.resumeOffer, Subagents: s.subagents,
-		Job: s.jobLocked(), Active: s.activeLocked(),
+		Job: s.jobLocked(), Active: s.activeLocked(), Rev: nextRev(),
 	}
 	if s.reply != nil {
 		in.Reply = &ReplyInfo{At: s.reply.At, Chars: s.reply.Chars, Paragraphs: s.reply.Paragraphs}
@@ -465,12 +509,69 @@ func (s *Session) Subscribe() ([]byte, *Sub) {
 	return snap, sub
 }
 
-// Unsubscribe removes a subscriber.
+// Unsubscribe removes a subscriber. When its view decided the size, the view used last of
+// those left decides it now.
 func (s *Session) Unsubscribe(sub *Sub) {
 	s.mu.Lock()
 	delete(s.subs, sub)
+	var next *Sub
+	if s.driver == sub {
+		s.driver = nil
+		for o := range s.subs {
+			if o.wantCols > 0 && (next == nil || o.used.After(next.used)) {
+				next = o
+			}
+		}
+		s.driver = next
+	}
 	s.mu.Unlock()
 	sub.close()
+	if next != nil {
+		s.Resize(next.wantCols, next.wantRows)
+	}
+}
+
+// Size is the terminal's size now.
+func (s *Session) Size() (cols, rows uint16) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.spec.Cols, s.spec.Rows
+}
+
+// SubResize records the size sub's view would take. It applies when that view decides the
+// size: the one last typed into or focused (Activate), else the first to say. Two views of one
+// console then never pull its size back and forth, which made a program draw for one size what
+// the other showed at another (a full-screen agent's input box twice).
+func (s *Session) SubResize(sub *Sub, cols, rows uint16) {
+	s.mu.Lock()
+	_, live := s.subs[sub]
+	sub.wantCols, sub.wantRows = cols, rows
+	_, driverLive := s.subs[s.driver]
+	drive := live && (s.driver == sub || s.driver == nil || !driverLive)
+	if drive {
+		s.driver = sub
+	}
+	s.mu.Unlock()
+	if drive {
+		s.Resize(cols, rows)
+	}
+}
+
+// Activate makes sub's view the one that decides the size: it was typed into or focused.
+func (s *Session) Activate(sub *Sub) {
+	s.mu.Lock()
+	if _, live := s.subs[sub]; !live {
+		s.mu.Unlock()
+		return
+	}
+	sub.used = time.Now()
+	was := s.driver
+	s.driver = sub
+	cols, rows := sub.wantCols, sub.wantRows
+	s.mu.Unlock()
+	if was != sub && cols > 0 && rows > 0 {
+		s.Resize(cols, rows)
+	}
 }
 
 // fanoutLocked delivers msg to every subscriber; full ones, and ones with more than
@@ -682,6 +783,10 @@ func (s *Session) launch(mode string) {
 	gen := s.gen
 	s.killing = false
 	s.mu.Unlock()
+	if a := s.m.agentFor(spec); a.Engine != "" {
+		s.launchChat(spec, a, mode)
+		return
+	}
 
 	host, ok := s.m.machines.Host(spec.MachineID)
 	if !ok {
@@ -931,6 +1036,10 @@ func (s *Session) Input(p []byte) error {
 	s.inMu.Lock()
 	defer s.inMu.Unlock()
 	s.mu.Lock()
+	if s.ag.Engine != "" {
+		s.mu.Unlock()
+		return ErrNextCodeInput
+	}
 	if s.spec.Asleep || s.sleeping || s.waking {
 		// it wakes, and gets the keys at its prompt (after what it had there)
 		typed := TypedInput(p)
@@ -985,7 +1094,7 @@ func (s *Session) trackLocked(p []byte) {
 	s.draft.feed(p)
 }
 
-// Resize applies the latest size from any client.
+// Resize sets the terminal's size (SubResize decides which view's size it is).
 func (s *Session) Resize(cols, rows uint16) {
 	cols = clamp(cols, 10, 500)
 	rows = clamp(rows, 4, 300)
@@ -998,12 +1107,51 @@ func (s *Session) Resize(cols, rows uint16) {
 	}
 	s.spec.Cols, s.spec.Rows = cols, rows
 	r := s.cur
+	// every view takes the new size (SizeMsg)
+	s.fanoutLocked(Msg{Size: &SizeMsg{Cols: cols, Rows: rows}})
 	s.mu.Unlock()
 	s.scr.Resize(int(cols), int(rows))
 	if r != nil {
 		_ = r.proc.Resize(cols, rows)
 	}
 	s.m.saveSoon()
+}
+
+// Scroll moves a console kept in tmux on a server by n lines of its history, up when n < 0, for
+// a mouse wheel over it (machine.SSH.TmuxScroll). Lines asked for while one command is on its way
+// add up and go in the next, so a fast wheel costs a command at a time. Other consoles: nothing,
+// the browser scrolls their scrollback itself.
+func (s *Session) Scroll(n int) {
+	s.mu.Lock()
+	name, mid := s.spec.TmuxName, s.spec.MachineID
+	if name == "" || n == 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.scrollBy += n
+	if s.scrolling {
+		s.mu.Unlock()
+		return
+	}
+	s.scrolling = true
+	s.mu.Unlock()
+	sm, ok := s.m.machines.SSH(mid)
+	go func() {
+		for {
+			s.mu.Lock()
+			k := s.scrollBy
+			s.scrollBy = 0
+			if k == 0 || !ok {
+				s.scrolling = false
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = sm.TmuxScroll(ctx, name, k)
+			cancel()
+		}
+	}()
 }
 
 // Screen returns a copy of the VT model's visible screen.

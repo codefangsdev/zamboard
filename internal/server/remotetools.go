@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"github.com/azamrizki/nextboard/internal/connlog"
 	"github.com/azamrizki/nextboard/internal/jobs"
 	"github.com/azamrizki/nextboard/internal/machine"
+	"github.com/azamrizki/nextboard/internal/nextcode/native"
 	"github.com/azamrizki/nextboard/internal/orch"
 	"github.com/azamrizki/nextboard/internal/profiles"
 	"github.com/azamrizki/nextboard/internal/project"
@@ -50,9 +52,14 @@ const (
 // remoteWorkDir is the local folder the CLI runs in for a folder on a server.
 // It stays empty and stable, so the agent's memory follows the server folder.
 func (s *Server) remoteWorkDir(machineID, cwd string) (string, error) {
-	sum := sha256.Sum256([]byte(cwd))
-	dir := s.st.Path("agents", "remote", machineID, hex.EncodeToString(sum[:6]))
+	dir := s.remoteWorkPath(machineID, cwd)
 	return dir, os.MkdirAll(dir, 0o700)
+}
+
+// remoteWorkPath is remoteWorkDir without making it: where the chats of that folder are.
+func (s *Server) remoteWorkPath(machineID, cwd string) string {
+	sum := sha256.Sum256([]byte(cwd))
+	return s.st.Path("agents", "remote", machineID, hex.EncodeToString(sum[:6]))
 }
 
 // launchContext is what the hub gives an agent's launch: the project's one
@@ -67,6 +74,9 @@ func (s *Server) launchContext(sp session.Spec) (*agent.LaunchContext, error) {
 			s.orch.MemoryForgotten(sp.ID) // nothing goes in at launch: it starts with nothing
 		}
 		return nil, nil
+	}
+	if a.Engine != "" {
+		return s.nextcodeContext(sp, a)
 	}
 	if s.hookURL == "" {
 		return nil, errors.New("the hook listener is not running yet")
@@ -83,19 +93,37 @@ func (s *Server) launchContext(sp session.Spec) (*agent.LaunchContext, error) {
 	}
 	var prompt strings.Builder
 	pf, hasProfile := s.profiles.Get(sp.ProfileID)
+	// hubConfig is the Claude config folder of this console when the hub made it (a profile it
+	// made, an API provider's): only there does the hub record folder trust, never in the
+	// user's own. trust records the hub's folder and, explicitly, the one the CLI runs in, so no
+	// trust dialog shows whatever a CLI version does with a folder below a trusted one.
+	hubConfig := ""
+	if claude {
+		switch {
+		case sp.ProviderID != "":
+			hubConfig = providerHub{s}.ConfigDir(sp.ProviderID, a)
+		case hasProfile && pf.CreatedByHub:
+			hubConfig = pf.Dir
+		}
+	}
+	trust := func(what string, folders ...string) {
+		if hubConfig == "" {
+			return
+		}
+		for _, f := range folders {
+			if err := profiles.TrustFolder(hubConfig, f); err != nil {
+				log.Printf("trust %s folder: %v", what, err)
+			}
+		}
+	}
 	if sp.RemoteMachineID != "" {
 		host, ok := s.machines.Host(sp.RemoteMachineID)
 		if !ok {
 			return nil, machine.ErrNotFound
 		}
 		c.Remote, c.WorkDir = true, sp.Cwd
-		// The folder the CLI runs in is empty and the hub's: no trust dialog for
-		// it. Only in config folders the hub made, never in the user's own.
-		if hasProfile && pf.CreatedByHub && claude {
-			if err := profiles.TrustFolder(pf.Dir, s.st.Path("agents", "remote")); err != nil {
-				log.Printf("trust agent folder: %v", err)
-			}
-		}
+		// The folder the CLI runs in is empty and the hub's: no trust dialog for it.
+		trust("agent", s.st.Path("agents", "remote"), sp.Cwd)
 		docs := []string{"AGENTS.md", "CLAUDE.md"}
 		if claude {
 			docs = []string{"CLAUDE.md", "AGENTS.md"}
@@ -116,22 +144,8 @@ func (s *Server) launchContext(sp session.Spec) (*agent.LaunchContext, error) {
 			return nil, project.ErrNotFound
 		}
 		c.WorkDir, c.TrustDir, c.AddDirs = sp.Cwd, sp.Cwd, rootAddDirs(pr)
-		if claude {
-			// the root folders are the hub's: no trust dialog for them, only in config folders the
-			// hub made (a profile it made, an API provider's), never in the user's own
-			dir := ""
-			switch {
-			case sp.ProviderID != "":
-				dir = providerHub{s}.ConfigDir(sp.ProviderID, a)
-			case hasProfile && pf.CreatedByHub:
-				dir = pf.Dir
-			}
-			if dir != "" {
-				if err := profiles.TrustFolder(dir, s.st.Path("roots")); err != nil {
-					log.Printf("trust root folder: %v", err)
-				}
-			}
-		}
+		// the root folders are the hub's: no trust dialog for them
+		trust("root", s.st.Path("roots"), sp.Cwd)
 	}
 	if parts := s.partsPrompt(sp); parts != "" {
 		if prompt.Len() > 0 {
@@ -190,6 +204,13 @@ func (s *Server) launchContext(sp session.Spec) (*agent.LaunchContext, error) {
 			prompt.WriteString(rule + "\n")
 		}
 	}
+	// where it keeps files: ~/.nextboard-agents/<project id>/<kind>/ here, ~/.nextboard/<project id>/<kind>/ on servers, never /tmp
+	if rule := agent.StorageRule(sp.ProjectID, s.st.Dir); rule != "" {
+		if prompt.Len() > 0 {
+			prompt.WriteString("\n")
+		}
+		prompt.WriteString(rule)
+	}
 	if !s.settings.View().Agents.CoAuthor {
 		if prompt.Len() > 0 {
 			prompt.WriteString("\n")
@@ -200,6 +221,114 @@ func (s *Server) launchContext(sp session.Spec) (*agent.LaunchContext, error) {
 		prompt.WriteString("\nFor webpage tests the user wants to watch, use nextboard MCP browser_test: open the URL, then snapshot/click/fill/press/scroll. A live browser card on the board shows your actions and cursor. The browser runs on the hub; localhost is the hub, not an SSH server.\n")
 	}
 	if c.Prompt = prompt.String(); c.Prompt != "" {
+		c.PromptFile = s.st.Path("agents", "prompts", sp.ID+".md")
+		if err := os.MkdirAll(filepath.Dir(c.PromptFile), 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(c.PromptFile, []byte(c.Prompt), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// nextcodeContext is the launch context of a NextCode console (docs/API-agents.md §30). NextCode
+// is independent of NextBoard's other agents (owner, 2026-11-20): its own login folder and its
+// own memory, and none of the hub's memory, launch prompt or MCP tools. It keeps what makes it
+// work safely in the project: its folders, the commands that need approval, the project's
+// sandbox, where it keeps files on servers, and the owner's rule on commit attribution.
+func (s *Server) nextcodeContext(sp session.Spec, a agent.Agent) (*agent.LaunchContext, error) {
+	if s.orch != nil {
+		s.orch.MemoryForgotten(sp.ID) // the project's memory does not go in: NextCode has its own
+	}
+	// Clean NextCode: nothing of the CLI's own setup or the account's goes in, only NextCode's
+	c := &agent.LaunchContext{NextCode: true}
+	if err := s.ncKit.Ensure(); err != nil {
+		return nil, err
+	}
+	if sp.MachineID == machine.LocalID {
+		// Must exist: Claude Code refuses a folder that does not.
+		c.AttachDir = s.st.Path("attachments")
+		if err := os.MkdirAll(c.AttachDir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	var prompt strings.Builder
+	if sp.RemoteMachineID != "" {
+		// on a server (or a read-only part): the CLI runs on This PC in an empty folder of the
+		// hub's and works there through the hub's tools; the server's ones only (handleRemoteMCP)
+		if s.hookURL == "" {
+			return nil, errors.New("the hook listener is not running yet")
+		}
+		host, ok := s.machines.Host(sp.RemoteMachineID)
+		if !ok {
+			return nil, machine.ErrNotFound
+		}
+		c.Remote, c.WorkDir = true, sp.Cwd
+		c.MCPURL = strings.TrimSuffix(s.hookURL, "/nb/hook") + "/nb/mcp/" + sp.ID
+		docs := []string{"CLAUDE.md", "AGENTS.md"}
+		extras := s.remoteExtras(host, sp.RemoteCwd, sp.Cwd, docs, "claude")
+		c.Commands = extras.commands
+		name := host.Info().Name
+		if sp.RemoteMachineID == machine.LocalID {
+			name = "" // a read-only part on This PC, reached the same way
+		}
+		prompt.WriteString(remotePrompt(name, sp.RemoteCwd, s.remoteProjectRules(host, sp.RemoteCwd, docs), false, extras))
+		prompt.WriteString("Your local Read, Write and Edit tools see only an empty folder on this computer. Never use them for project files.\n")
+	}
+	if sp.Root {
+		pr, ok := s.projects.Get(sp.ProjectID)
+		if !ok {
+			return nil, project.ErrNotFound
+		}
+		c.WorkDir, c.TrustDir, c.AddDirs = sp.Cwd, sp.Cwd, rootAddDirs(pr)
+	}
+	if s.orch != nil {
+		c.Blocked = s.blockedIn(sp.ProjectID, sp.PartID)
+		if sp.Root {
+			c.Blocked = s.rootBlocked(sp.ProjectID)
+		}
+	}
+	if sp.MachineID == machine.LocalID && !c.Remote {
+		if pr, ok := s.projects.Get(sp.ProjectID); ok && pr.Sandbox != "" {
+			c.Sandbox = &agent.Sandbox{Network: pr.Sandbox != project.SandboxOffline, Write: sandboxWrites()}
+			rule := sandboxRule(c.Sandbox.Network)
+			if sp.Root {
+				for _, d := range c.AddDirs {
+					if !slices.Contains(c.Sandbox.Write, d) {
+						c.Sandbox.Write = append(c.Sandbox.Write, d)
+					}
+				}
+				rule = rootSandboxRule(c.Sandbox.Network)
+			}
+			prompt.WriteString(rule + "\n")
+		}
+	}
+	// where it keeps files, here and on servers, as every agent of the project does
+	prompt.WriteString(agent.StorageRule(sp.ProjectID, s.st.Dir))
+	if !s.settings.View().Agents.CoAuthor {
+		prompt.WriteString(agent.NoCoAuthorRule + "\n")
+	}
+	// the hub's MCP server: NextCode's agent tool (its sub-agents), and a server's tools there
+	if c.MCPURL == "" && s.hookURL != "" {
+		c.MCPURL = strings.TrimSuffix(s.hookURL, "/nb/hook") + "/nb/mcp/" + sp.ID
+	}
+	// NextCode's skills and memory: files it reads and keeps with its own tools, on every engine
+	prompt.WriteString("\n" + s.ncKit.Prompt(sp.ProjectID))
+	c.AddDirs = append(c.AddDirs, s.ncKit.SkillsDir(), s.ncKit.MemoryDir())
+	// its MCP servers: those Settings › NextCode gives it, none of the CLI's or the account's
+	c.MCP, c.MCPEnv = s.nextcodeMCP(sp)
+	c.Prompt = prompt.String()
+	if a.CapBase() == "claude" {
+		// Claude Code runs with NextCode's whole system prompt instead of its own; the others
+		// add the context to theirs (NextCode's own agent has the same prompt already)
+		dirs := append([]string{}, c.AddDirs...)
+		if c.AttachDir != "" {
+			dirs = append(dirs, c.AttachDir)
+		}
+		c.Prompt = native.SystemPrompt(sp.Cwd, dirs, c.Prompt)
+	}
+	if c.Prompt != "" {
 		c.PromptFile = s.st.Path("agents", "prompts", sp.ID+".md")
 		if err := os.MkdirAll(filepath.Dir(c.PromptFile), 0o700); err != nil {
 			return nil, err
@@ -272,6 +401,8 @@ type rpcRequest struct {
 // remoteTarget is what one token may reach: a server's files, the project's
 // memory, or both.
 type remoteTarget struct {
+	// agents: NextCode's agent tool (a NextCode console, not one of its sub-agents)
+	agents         bool
 	machineID, cwd string
 	readOnly       bool
 	projectID      string
@@ -290,6 +421,10 @@ type remoteTarget struct {
 	// root: a console at the project root (roots.go), which names the part of every file call;
 	// own: the call's part is one it changes with its own tools (partTarget.own)
 	root, own bool
+	// databases: the project has connections agents may use (h_db_agents.go). A SmartDB run
+	// reaches only dbConn, its calls shown live under dbRun, recorded as dbWho.
+	databases            bool
+	dbConn, dbRun, dbWho string
 }
 
 func (t remoteTarget) tools() []map[string]any {
@@ -317,9 +452,20 @@ func (t remoteTarget) tools() []map[string]any {
 		} else {
 			list = append(list, memoryToolsOnePart...)
 		}
+		// listed whether or not a mission runs: CLIs keep the list they got at start
+		if t.sessionID != "" {
+			list = append(list, missionToolList...)
+			list = append(list, boardToolList...)
+		}
 	}
 	if t.credentials && t.sessionID != "" && t.projectID != "" {
 		list = append(list, credentialToolList...)
+	}
+	if t.databases && t.projectID != "" {
+		list = append(list, dbToolList...)
+	}
+	if t.agents && t.sessionID != "" {
+		list = append(list, agentToolDef)
 	}
 	return list
 }
@@ -327,16 +473,31 @@ func (t remoteTarget) tools() []map[string]any {
 // handleRemoteMCP serves MCP to a console. There is no event stream, so GET
 // answers 405 as the protocol allows.
 func (s *Server) handleRemoteMCP(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.sessions.Get(r.PathValue("sid"))
-	if !ok || !sess.HookTokenOK(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")) {
+	sid := r.PathValue("sid")
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	sess, ok := s.sessions.Get(sid)
+	// a NextCode sub-agent comes with a token of its own: the console's tools, no sub-agents
+	sub := false
+	if ok && !sess.HookTokenOK(token) {
+		owner, found := s.subAgentSession(token)
+		ok, sub = found && owner == sid, true
+	}
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	sp := sess.Spec()
 	t := remoteTarget{machineID: sp.RemoteMachineID, cwd: sp.RemoteCwd, projectID: sp.ProjectID, memory: true, sessionID: sp.ID, workspaceID: sp.WorkspaceID,
-		credentials: sp.ProjectID != "" && s.credVault != nil && s.credVault.HasAgentEntries(sp.ProjectID)}
+		credentials: sp.ProjectID != "" && s.credVault != nil && s.credVault.HasAgentEntries(sp.ProjectID),
+		databases:   sp.ProjectID != "" && s.dbAgentsMay(sp.ProjectID)}
+	if sess.IsNextCode() {
+		// independent of NextBoard's agents (docs/API-agents.md §30): the server's tools only,
+		// and NextCode's agent tool for its sub-agents (not for a sub-agent itself)
+		t.memory, t.credentials, t.databases = false, false, false
+		t.agents = !sub
+	}
 	s.withParts(&t, sp)
-	if len(t.tools()) == 0 {
+	if len(t.tools()) == 0 && !sess.IsNextCode() {
 		http.Error(w, "this console does not use hub tools", http.StatusNotFound)
 		return
 	}
@@ -409,6 +570,9 @@ func (s *Server) remoteRPC(ctx context.Context, t remoteTarget, req rpcRequest) 
 		return map[string]any{}, nil
 	case "tools/list":
 		list := t.tools()
+		if list == nil {
+			list = []map[string]any{} // an array, also with none (a NextCode sub-agent on This PC)
+		}
 		return map[string]any{"tools": list}, nil
 	case "tools/call":
 		var p struct {
@@ -421,6 +585,15 @@ func (s *Server) remoteRPC(ctx context.Context, t remoteTarget, req rpcRequest) 
 		if p.Name == "browser_test" {
 			return remoteAnswer(s.browserTest(ctx, t, p.Arguments)), nil
 		}
+		if p.Name == "agent" {
+			if !t.agents {
+				return remoteAnswer("this console does not have the tool agent: a sub-agent starts no sub-agents of its own", true), nil
+			}
+			return remoteAnswer(s.runSubAgents(ctx, t.sessionID, p.Arguments)), nil
+		}
+		if !t.memory && (strings.HasPrefix(p.Name, "memory_") || strings.HasPrefix(p.Name, "credential_") || missionTools[p.Name] || p.Name == "board_diagram") {
+			return remoteAnswer("this console does not have the tool "+p.Name, true), nil
+		}
 		if strings.HasPrefix(p.Name, "memory_") {
 			text, err := s.runMemoryTool(t, p.Name, p.Arguments)
 			if err != nil {
@@ -430,6 +603,22 @@ func (s *Server) remoteRPC(ctx context.Context, t remoteTarget, req rpcRequest) 
 		}
 		if strings.HasPrefix(p.Name, "credential_") {
 			return remoteAnswer(s.credentialTool(ctx, t, p.Name, p.Arguments)), nil
+		}
+		if strings.HasPrefix(p.Name, "db_") || strings.HasPrefix(p.Name, "redis_") {
+			if !t.databases {
+				return remoteAnswer("this console does not have the tool "+p.Name, true), nil
+			}
+			return remoteAnswer(s.dbTool(ctx, t, p.Name, p.Arguments)), nil
+		}
+		if missionTools[p.Name] {
+			text, err := s.runMissionTool(t, p.Name, p.Arguments)
+			if err != nil {
+				return remoteAnswer(err.Error(), true), nil
+			}
+			return remoteAnswer(text, false), nil
+		}
+		if p.Name == "board_diagram" {
+			return remoteAnswer(s.boardDiagramTool(t, p.Arguments)), nil
 		}
 		// a command started in the background is the console's, wherever it runs
 		if p.Name == "bash_output" || p.Name == "bash_kill" {
@@ -659,7 +848,9 @@ func toolSchema(required []string, props map[string]any) map[string]any {
 }
 
 var remoteToolList = []map[string]any{
+	// readOnlyHint: Claude Code runs the tools that only read side by side, not one after another
 	{"name": "read_file", "description": "Read a text file on the server. Lines come numbered as `number<TAB>text`; the number is not part of the file.",
+		"annotations": map[string]any{"readOnlyHint": true},
 		"inputSchema": toolSchema([]string{"path"}, map[string]any{
 			"path":   map[string]any{"type": "string", "description": "Absolute, or relative to the project folder."},
 			"offset": map[string]any{"type": "integer", "description": "First line to return, from 1."},
@@ -675,12 +866,14 @@ var remoteToolList = []map[string]any{
 			"new_string":  map[string]any{"type": "string"},
 			"replace_all": map[string]any{"type": "boolean"}})},
 	{"name": "grep", "description": "Search file contents on the server with a regular expression. Answers `file:line:text`.",
+		"annotations": map[string]any{"readOnlyHint": true},
 		"inputSchema": toolSchema([]string{"pattern"}, map[string]any{
 			"pattern":     map[string]any{"type": "string"},
 			"path":        map[string]any{"type": "string", "description": "Folder or file, the project folder by default."},
 			"include":     map[string]any{"type": "string", "description": "Only files matching this glob, e.g. *.go."},
 			"ignore_case": map[string]any{"type": "boolean"}})},
 	{"name": "glob", "description": "List files on the server whose path matches a glob, e.g. **/*.go. At most 500.",
+		"annotations": map[string]any{"readOnlyHint": true},
 		"inputSchema": toolSchema([]string{"pattern"}, map[string]any{
 			"pattern": map[string]any{"type": "string"},
 			"path":    map[string]any{"type": "string", "description": "Folder to look in, the project folder by default."}})},
@@ -690,6 +883,7 @@ var remoteToolList = []map[string]any{
 			"timeout_ms":        map[string]any{"type": "integer", "description": "2 minutes by default, 10 at most. Not for run_in_background."},
 			"run_in_background": map[string]any{"type": "boolean", "description": "Start it and answer at once with an id; it may run up to an hour. Read its output as it comes with bash_output."}})},
 	{"name": "bash_output", "description": "What a background command started with bash run_in_background has printed since the last call (stdout and stderr together), and whether it still runs or how it ended.",
+		"annotations": map[string]any{"readOnlyHint": true},
 		"inputSchema": toolSchema([]string{"id"}, map[string]any{
 			"id":      map[string]any{"type": "string", "description": "The id bash gave, e.g. bg_1a2b3c4d."},
 			"wait_ms": map[string]any{"type": "integer", "description": "Wait up to this long for new output or the end, 30000 at most. 0 answers at once."}})},
@@ -852,6 +1046,83 @@ func (s *Server) runMemoryTool(t remoteTarget, name string, raw json.RawMessage)
 	return "", fmt.Errorf("unknown tool %q", name)
 }
 
+// missionToolList are a team's tools on a mission (docs/API-orchestration.md §22): agents reach
+// each other only through the hub, and every message stands in the thread for the owner to see.
+var missionToolList = []map[string]any{
+	{"name": "mission_read", "description": "Read the mission you are part of: its goal, when it counts as done, your own tasks, your teammates (handle, role, part and state), the shared brief with its rev, and the latest team messages to or from you. Read it before you start, and again when a teammate says the brief changed.",
+		"annotations": map[string]any{"readOnlyHint": true},
+		"inputSchema": toolSchema([]string{}, map[string]any{})},
+	{"name": "team_ask", "description": "Ask a teammate in your mission, or the lead, something you need from them, for example the exact shape of an endpoint. The hub delivers the question when they are ready and keeps it in the mission's thread. Their answer comes to you later as a message, never as the result of this tool: go on with what does not depend on it, or end your turn.",
+		"inputSchema": toolSchema([]string{"to", "question"}, map[string]any{
+			"to":       map[string]any{"type": "string", "description": "A teammate's handle as mission_read lists it, or \"lead\"."},
+			"question": map[string]any{"type": "string", "description": "The question, complete on its own: they do not see your conversation. At most 4000 characters."}})},
+	{"name": "team_reply", "description": "Answer a question a teammate asked you (a message saying \"@Name asks you … question q_…\"). The hub delivers your answer to them and closes the question.",
+		"inputSchema": toolSchema([]string{"question", "answer"}, map[string]any{
+			"question": map[string]any{"type": "string", "description": "The question's id, q_… as the message gave it."},
+			"answer":   map[string]any{"type": "string", "description": "Your answer, complete on its own. At most 4000 characters."}})},
+	{"name": "team_update", "description": "Tell the team something without asking anything: the contract changed, you pushed a change, an endpoint is ready. With to, the note is delivered to that teammate; without, it is only kept in the thread, and the lead reads it on its next turn.",
+		"inputSchema": toolSchema([]string{"text"}, map[string]any{
+			"text": map[string]any{"type": "string", "description": "The note, at most 4000 characters."},
+			"to":   map[string]any{"type": "string", "description": "A teammate's handle, to deliver it to them."}})},
+	{"name": "mission_doc", "description": "Change the mission's shared brief: the contract the team works to (endpoints, data shapes, who does what). append adds your text at the end. replace sets the whole brief and needs the rev mission_read showed, so a newer change by a teammate is never overwritten; read again and redo yours when it says the brief changed. Tell the teammates a change affects with team_update.",
+		"inputSchema": toolSchema([]string{"text", "mode"}, map[string]any{
+			"text": map[string]any{"type": "string", "description": "Markdown. With append, only what you add."},
+			"mode": map[string]any{"type": "string", "enum": []string{"append", "replace"}},
+			"rev":  map[string]any{"type": "integer", "description": "The brief's rev as mission_read showed it. Needed for replace."}})},
+	{"name": "mission_report", "description": "Report on your own task in the mission to the lead. done: your task is finished; summary says what you built or changed, the files or parts it touched and the tests you ran. blocked: you cannot go on; summary says why, and the lead is told at once. progress: where you are, only kept in the thread. Add needs when you need something from the lead or the owner; the lead is told at once.",
+		"inputSchema": toolSchema([]string{"status", "summary"}, map[string]any{
+			"status":  map[string]any{"type": "string", "enum": []string{"done", "blocked", "progress"}},
+			"summary": map[string]any{"type": "string", "description": "At most 4000 characters."},
+			"needs":   map[string]any{"type": "string", "description": "What you need, and from whom."}})},
+}
+
+// missionTools are the names of missionToolList.
+var missionTools = func() map[string]bool {
+	out := map[string]bool{}
+	for _, x := range missionToolList {
+		out[x["name"].(string)] = true
+	}
+	return out
+}()
+
+// runMissionTool answers a team tool for the console of t.
+func (s *Server) runMissionTool(t remoteTarget, name string, raw json.RawMessage) (string, error) {
+	if t.sessionID == "" || s.orch == nil {
+		return "", orch.ErrNotInMission
+	}
+	var a struct {
+		To       string `json:"to"`
+		Question string `json:"question"`
+		Answer   string `json:"answer"`
+		Text     string `json:"text"`
+		Mode     string `json:"mode"`
+		Rev      *int   `json:"rev"`
+		Status   string `json:"status"`
+		Summary  string `json:"summary"`
+		Needs    string `json:"needs"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %v", err)
+		}
+	}
+	switch name {
+	case "mission_read":
+		return s.orch.MissionReadText(t.sessionID)
+	case "team_ask":
+		return s.orch.TeamAsk(t.sessionID, a.To, a.Question)
+	case "team_reply":
+		return s.orch.TeamReply(t.sessionID, a.Question, a.Answer)
+	case "team_update":
+		return s.orch.TeamUpdate(t.sessionID, a.Text, a.To)
+	case "mission_doc":
+		return s.orch.MissionDocEdit(t.sessionID, a.Text, a.Mode, a.Rev)
+	case "mission_report":
+		return s.orch.MissionReport(t.sessionID, a.Status, a.Summary, a.Needs)
+	}
+	return "", fmt.Errorf("unknown tool %q", name)
+}
+
 // remoteReadTools change nothing on the server.
 var remoteReadTools = map[string]bool{"read_file": true, "grep": true, "glob": true}
 
@@ -969,12 +1240,23 @@ func editRemoteFile(ctx context.Context, host machine.Host, p, oldText, newText 
 	return fmt.Sprintf("Edited %s (%d replacement%s)", p, n, map[bool]string{true: "", false: "s"}[n == 1]), nil
 }
 
-// remoteSearch runs ripgrep when the server has it, else the POSIX fallback.
-func remoteSearch(ctx context.Context, host machine.Host, cwd, rg, fallback string) (*machine.ExecResult, error) {
-	script := `if command -v rg >/dev/null 2>&1; then ` + rg + `; else ` + fallback + `; fi`
+// remoteSearch runs ripgrep when the server has it. Else, in a git work tree, git (when not
+// ""), which leaves out what .gitignore does as ripgrep does: the logs, builds and
+// dependencies a plain grep searches for minutes. Else the POSIX fallback.
+func remoteSearch(ctx context.Context, host machine.Host, cwd, rg, git, fallback string) (*machine.ExecResult, error) {
+	script := `if command -v rg >/dev/null 2>&1; then ` + rg + `; else `
+	if git != "" {
+		// 0: found, 1: nothing found; anything else (a path outside the work tree): the fallback
+		script += `if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then ` + git + `; s=$?; [ $s -le 1 ] && exit $s; fi; `
+	}
+	script += fallback + `; fi`
 	return machine.Exec(ctx, host, machine.ExecSpec{Cwd: cwd, Script: `exec "${SHELL:-/bin/sh}" -lc ` + machine.Quote(script),
 		Timeout: remoteBashDefault, IdleTimeout: remoteBashDefault})
 }
+
+// grepSkips are what the POSIX grep leaves out, as ripgrep would through .gitignore: git's
+// own folder, dependencies and logs (a search in a folder of logs takes minutes).
+var grepSkips = []string{"--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude=*.log"}
 
 func runRemoteGrep(ctx context.Context, host machine.Host, cwd, pattern, dir, include string, ignoreCase bool) (string, error) {
 	if pattern == "" {
@@ -984,15 +1266,23 @@ func runRemoteGrep(ctx context.Context, host machine.Host, cwd, pattern, dir, in
 		dir = "."
 	}
 	rg := []string{"rg", "-n", "--no-heading", "--color", "never"}
-	grep := []string{"grep", "-rnE"}
+	// tracked files and new ones .gitignore does not leave out, without binary ones
+	git := []string{"git", "-c", "core.quotePath=false", "grep", "-n", "-I", "-E", "--untracked", "--color=never"}
+	// -s: a file it may not read is no failure of the search (ripgrep goes on past it too)
+	grep := append([]string{"grep", "-rnEIs"}, grepSkips...)
 	if ignoreCase {
-		rg, grep = append(rg, "-i"), append(grep, "-i")
+		rg, git, grep = append(rg, "-i"), append(git, "-i"), append(grep, "-i")
 	}
+	spec := dir // git's pathspec: one, since several are or-ed; its * also matches a /
 	if include != "" {
 		rg, grep = append(rg, "-g", include), append(grep, "--include="+include)
+		spec = include
+		if dir != "." {
+			spec = strings.TrimSuffix(dir, "/") + "/" + include
+		}
 	}
-	rg, grep = append(rg, "-e", pattern, "--", dir), append(grep, "-e", pattern, "--", dir)
-	res, err := remoteSearch(ctx, host, cwd, machine.Join(rg...), machine.Join(grep...))
+	rg, git, grep = append(rg, "-e", pattern, "--", dir), append(git, "-e", pattern, "--", spec), append(grep, "-e", pattern, "--", dir)
+	res, err := remoteSearch(ctx, host, cwd, machine.Join(rg...), machine.Join(git...), machine.Join(grep...))
 	if err != nil {
 		return "", err
 	}
@@ -1001,6 +1291,11 @@ func runRemoteGrep(ctx context.Context, host machine.Host, cwd, pattern, dir, in
 		return "", fmt.Errorf("the search was stopped after %s", remoteBashDefault)
 	case res.ExitCode == 1 && len(res.Stdout) == 0:
 		return "No matches.", nil
+	case res.ExitCode > 1 && len(res.Stdout) > 0:
+		// what it found, though some files could not be read
+		return string(res.Stdout), nil
+	case res.ExitCode > 1 && len(bytes.TrimSpace(res.Stderr)) == 0:
+		return "No matches.", nil // only files it may not read, which -s keeps quiet
 	case res.ExitCode > 1:
 		return "", fmt.Errorf("exit code %d\n%s", res.ExitCode, res.Stderr)
 	}
@@ -1017,7 +1312,7 @@ func runRemoteGlob(ctx context.Context, host machine.Host, cwd, pattern, dir str
 	limit := " | head -n 500"
 	rg := machine.Join("rg", "--files", "-g", pattern, "--", dir) + limit
 	find := machine.Join("find", dir, "-type", "f", "-name", path.Base(pattern), "-not", "-path", "*/.git/*") + limit
-	res, err := remoteSearch(ctx, host, cwd, rg, find)
+	res, err := remoteSearch(ctx, host, cwd, rg, "", find)
 	if err != nil {
 		return "", err
 	}
@@ -1081,4 +1376,32 @@ func (s *Server) handleConnLog(w http.ResponseWriter, r *http.Request, p *princi
 	q.Limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
 	items := s.connLog.Read(q)
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "summary": connlog.Summarize(items)})
+}
+
+// nextcodeMCP are the MCP servers of a NextCode console: those of the hub's (Settings › MCP
+// servers) that Settings › NextCode gives NextCode, as they reach this console's project and
+// place; none by default.
+func (s *Server) nextcodeMCP(sp session.Spec) ([]agent.MCPServer, []string) {
+	want := s.settings.View().NextCode.MCP
+	if len(want) == 0 || s.mcp == nil {
+		return nil, nil
+	}
+	all, env := s.mcp.ForLaunch(sp.ProjectID, sp.RemoteMachineID != "")
+	var servers []agent.MCPServer
+	keep := map[string]bool{}
+	for _, m := range all {
+		if slices.Contains(want, m.Name) {
+			servers = append(servers, m)
+			for _, v := range append(append([]agent.MCPVar{}, m.Headers...), m.Env...) {
+				keep[v.Var] = true
+			}
+		}
+	}
+	var vars []string
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); keep[k] {
+			vars = append(vars, kv)
+		}
+	}
+	return servers, vars
 }

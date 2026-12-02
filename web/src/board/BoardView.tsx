@@ -29,11 +29,12 @@ import {
   type NodeChange,
   type NodeTypes,
   type OnConnectEnd,
+  type ReactFlowProps,
   type Viewport,
 } from '@xyflow/react';
 import { AgentFlyout, AllAgentsDialog } from '../agents/AgentPicker';
 import { SpawnPanel } from './SpawnPanel';
-import { byPriority } from '../agents/catalog';
+import { byPriority, isChatAgent } from '../agents/catalog';
 import { setArmed } from '../agents/catalog';
 import { jumpToNextNeedsYou, registerBoardFocus } from '../agents/jump';
 import { currentShortcuts, useShortcuts } from '../agents/settings';
@@ -45,6 +46,7 @@ import { Icon, type IconName } from '../components/Icon';
 import { ContextMenu, type MenuEntry } from '../components/Menu';
 import { toast } from '../components/Toast';
 import { arrangeOps } from './arrange';
+import { FILE_DROP_ATTR } from '../lib/fileDrop';
 import { prefs } from '../lib/format';
 import { isRoot, placementOfSession, projectParts, ROOT, type Placement } from '../lib/parts';
 import { defaultPlacement, focusedPlacement, isMultiPart, lastPlacement, machineOfPlace, placeFromValue, placeLabel, placeShort, placeValue, rememberPlacement, ROOT_VALUE } from '../lib/placement';
@@ -77,7 +79,7 @@ import { CommandBar } from '../orch/CommandBar';
 import { orchStore, useOrch } from '../orch/store';
 import { boardPath, navigate } from '../lib/router';
 import type { UiAction } from '../orch/types';
-import { alignmentGuides, boundsOf, type Guide } from './geometry';
+import { alignmentGuides, boundsOf, sameGuides, type Guide } from './geometry';
 import { Inspector } from './Inspector';
 import { baseName, DEFAULT_SIZE, dirName, nodeLabel, readGroup, readNote } from './kinds';
 import { DEFAULT_H, DEFAULT_W, MINIMAP_H, MINIMAP_W, placeNear } from './layout';
@@ -95,7 +97,9 @@ import { SnapshotsPanel } from './SnapshotsPanel';
 import { TerminalNode } from './TerminalNode';
 import { CalendarTile } from './tiles/CalendarTile';
 import { UptimeTile } from './tiles/UptimeTile';
+import { ResourcesTile } from './tiles/ResourcesTile';
 import { CredentialsTile } from './tiles/CredentialsTile';
+import { DatabaseTile } from './tiles/DatabaseTile';
 import { ChecklistTile } from './tiles/ChecklistTile';
 import { FileTile } from './tiles/FileTile';
 import { ImageTile } from './tiles/ImageTile';
@@ -125,6 +129,7 @@ import type { GuiApp, GuiSession } from '../gui/api';
 import { AppPicker } from '../gui/AppPicker';
 import { AppTile } from '../gui/AppTile';
 import { BoardEnvContext, UiStore, type BoardEnv, type Tool } from './ui';
+import type { ChatView } from '../chats/types';
 import { deviceEntries, sizesInMenu } from './cardSize';
 
 const MarkupEditor = lazy(() => import('./MarkupEditor'));
@@ -139,6 +144,8 @@ const HandoffDialog = lazy(() => import('../orch/panels/HandoffDialog'));
 // Phase 7 panels and studios: loaded on first use
 const GitPanel = lazy(() => import('../git/GitPanel'));
 const DiagramsPanel = lazy(() => import('../studio/diagrams/DiagramsPanel'));
+const ChatsPanel = lazy(() => import('../chats/ChatsPanel'));
+const ResumeDialog = lazy(() => import('../chats/ResumeDialog').then((m) => ({ default: m.ResumeDialog })));
 const DrawingCards = lazy(() => import('../studio/diagrams/DrawingCards'));
 const DocumentsStudio = lazy(() => import('../studio/documents/DocumentsStudio'));
 const MarkdownStudio = lazy(() => import('../studio/markdown/MarkdownStudio'));
@@ -152,7 +159,9 @@ const NODE_TYPES: NodeTypes = {
   kanban: KanbanTile,
   calendar: CalendarTile,
   uptime: UptimeTile,
+  resources: ResourcesTile,
   credentials: CredentialsTile,
+  database: DatabaseTile,
   shape: ShapeTile,
   line: LineTile,
   ink: InkTile,
@@ -175,6 +184,23 @@ const NODE_TYPES: NodeTypes = {
 
 /** Keep fitted nodes clear of the floating header (top), rails (sides) and dock (bottom). */
 const FIT_PAD = { top: 132, bottom: 200, left: 88, right: 88 };
+/** Stable props: React Flow copies each changed prop into its store on every render. */
+const MINIMAP_STYLE = { width: MINIMAP_W, height: MINIMAP_H } as const;
+const PRO_OPTIONS = { hideAttribution: true } as const;
+
+/** Pan / zoom under way. The canvas gets its own layer (tiles.css), the chrome drops its blur
+ *  (board.css) and busy wires hold still: each would otherwise repaint on every frame. */
+function setMoving(canvas: HTMLElement | null, on: boolean) {
+  canvas?.classList.toggle('is-moving', on);
+  document.documentElement.toggleAttribute('data-board-moving', on);
+  // SMIL sparks (edges.tsx) ignore CSS; every edge is its own <svg>, so this pauses only them
+  canvas?.querySelectorAll<SVGGElement>('.nb-wire-flow').forEach((g) => {
+    const svg = g.ownerSVGElement;
+    if (on) svg?.pauseAnimations?.();
+    else svg?.unpauseAnimations?.();
+  });
+}
+
 const FIT_OPTIONS = { maxZoom: 1, padding: { top: `${FIT_PAD.top}px`, bottom: `${FIT_PAD.bottom}px`, left: `${FIT_PAD.left}px`, right: `${FIT_PAD.right}px` } } as const;
 const EXTENT: [[number, number], [number, number]] = [
   [-20000, -20000],
@@ -281,7 +307,7 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
   const selection = useSyncExternalStore(ctl.subscribeSelection, ctl.getSelection);
   useSyncExternalStore(ctl.subscribeHistory, ctl.getHistoryVersion);
   const uiState = useSyncExternalStore(ui.subscribe, ui.get);
-  const { tool, editing, penColor, penWidth, panel, markup, filePicker, appPicker, mission, composer, handoff, connectFrom, studio } = uiState;
+  const { tool, editing, penColor, penWidth, panel, markup, filePicker, appPicker, mission, composer, handoff, connectFrom, studio, resumeChat } = uiState;
   const [browserTestPicker, setBrowserTestPicker] = useState(false);
   const diagramRuns = useDiagramRuns(ctl.workspaceId);
   const voice = useVoicePrefs();
@@ -1074,7 +1100,9 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
       const box = boundsOf(dragged.map((d) => ({ x: d.position.x, y: d.position.y, w: d.width ?? 0, h: d.height ?? 0 })));
       if (!box) return;
       const others = ctl.nodes.filter((n) => !ids.has(n.id) && n.kind !== 'ink').slice(-400).map(rectOf);
-      setGuides(alignmentGuides(box, others, 6 / rf.getZoom()));
+      const next = alignmentGuides(box, others, 6 / rf.getZoom());
+      // a fresh [] each frame would re-render the whole canvas even with no guide shown
+      setGuides((g) => (sameGuides(g, next) ? g : next));
     },
     [ctl, rf],
   );
@@ -1084,7 +1112,7 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
     dragStart.current = null;
     dragFlow.current = new Set();
     setDragging(EMPTY);
-    setGuides([]);
+    setGuides((g) => (g.length ? [] : g));
     if (!start) return;
     const undo: Op[] = [];
     const redo: Op[] = [];
@@ -1264,6 +1292,33 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
     if (kind === 'code') openCode(extra.path ? { file: { path: extra.path } } : {});
     else ui.set({ studio: { kind, ...extra } });
   };
+  /**
+   * Where a resumed chat's new console goes: next to the tiles of the place it started in (its
+   * part, or the root) when this board has some, else near the middle of the view.
+   */
+  const resumeAt = (c: ChatView) => {
+    const sessions = store.getState().sessions;
+    const mine = ctl.nodes.filter((n) => {
+      const s = n.kind === 'terminal' ? sessions[String(n.data.sessionId ?? '')] : undefined;
+      return !!s && (c.root ? !!s.root : !!c.partId && s.partId === c.partId);
+    });
+    const box = boundsOf(mine.map(rectOf));
+    const center = box ? { x: box.x + box.w + DEFAULT_W / 2 + 40, y: box.y + DEFAULT_H / 2 } : viewCenter();
+    const r = placeNear(ctl.nodes.filter((n) => n.kind !== 'ink').map(rectOf), center, DEFAULT_W, DEFAULT_H);
+    return { x: r.x, y: r.y, near: !!box };
+  };
+  /** A lead chat resumed from the Chats panel: show the thread it is in. */
+  const openLeadThread = (threadId: string) => {
+    if (threadId === project.id) {
+      if (phone) setPhoneTab('lead');
+      else ui.set({ leadThread: ui.get().leadThread + 1 });
+      return;
+    }
+    if (!ctl.node(threadId)) return;
+    ctl.select([threadId]);
+    if (phone) focusCard(threadId);
+    else frame(threadId);
+  };
   /** The right rail: what a project is worked with. What goes on the board is in the right-click ring. */
   const railItems: InsertItem[] = [
     { icon: 'code', label: 'Code editor', onClick: () => openStudio('code') },
@@ -1276,7 +1331,8 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
         setStudioMenu({ x: r.left - 220, y: r.top });
       },
     },
-    { icon: 'brain', label: 'Memory', shortcut: shortcuts.memory.toUpperCase(), active: panel === 'memory', onClick: () => togglePanel('memory'), sepBefore: true },
+    { icon: 'message', label: 'Chats', active: panel === 'chats', onClick: () => togglePanel('chats'), sepBefore: true },
+    { icon: 'brain', label: 'Memory', shortcut: shortcuts.memory.toUpperCase(), active: panel === 'memory', onClick: () => togglePanel('memory') },
     { icon: 'branch', label: 'Git', shortcut: shortcuts.git.toUpperCase(), active: panel === 'git', onClick: () => togglePanel('git') },
     {
       icon: 'loop',
@@ -1295,9 +1351,12 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
     { icon: 'kanban', label: 'Kanban', onClick: () => insertAt('kanban') },
     { icon: 'calendar', label: 'Calendar', onClick: () => insertAt('calendar') },
     { icon: 'activity', label: 'Uptime monitor', onClick: () => insertAt('uptime') },
+    { icon: 'monitor', label: 'This PC resources', onClick: () => insertAt('resources') },
     { icon: 'key', label: 'Credentials', onClick: () => insertAt('credentials') },
+    { icon: 'database', label: 'Database', onClick: () => insertAt('database') },
     { icon: 'fileCode', label: 'File from project', onClick: () => ui.set({ filePicker: viewCenter() }) },
     { icon: 'orchestrator', label: 'Orchestrator card', onClick: () => insertAt('orchestrator') },
+    { icon: 'flag', label: 'Mission tile', onClick: () => insertAt('mission') },
     { icon: 'memoryCard', label: 'Memory tile', onClick: () => insertAt('memory') },
     { icon: 'globe', label: 'Web page', onClick: () => insertNode('web') },
     { icon: 'monitor', label: 'Desktop app', onClick: () => ui.set({ appPicker: {} }) },
@@ -1464,7 +1523,9 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
               void spawnAt(
                 a.id === nt.agentId
                   ? onProvider({ ...nt.choice(), profileId: undefined, providerId: undefined, ...splitAccount(account) })
-                  : { ...nt.choice(), preset: a.id, yolo: undefined, profileId: undefined, model: undefined, effort: undefined },
+                  : // NextCode asks in its own permission mode, never in the hub's Yolo default; the armed
+                    // agent's account is not this one's (its API engine gets the provider the panel gives)
+                    { ...nt.choice(), preset: a.id, yolo: isChatAgent(a) ? false : undefined, profileId: undefined, providerId: undefined, ...splitAccount(account), model: undefined, effort: undefined },
                 at,
               );
             }}
@@ -1536,11 +1597,14 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
     { icon: 'kanban', label: 'Kanban', onSelect: () => insertAt('kanban', at) },
     { icon: 'calendar', label: 'Calendar', onSelect: () => insertAt('calendar', at) },
     { icon: 'activity', label: 'Uptime monitor', onSelect: () => insertAt('uptime', at) },
+    { icon: 'monitor', label: 'This PC resources', onSelect: () => insertAt('resources', at) },
     { icon: 'key', label: 'Credentials', onSelect: () => insertAt('credentials', at) },
+    { icon: 'database', label: 'Database', onSelect: () => insertAt('database', at) },
     { icon: 'fileCode', label: 'File from project', onSelect: () => ui.set({ filePicker: at }) },
     { icon: 'branch', label: 'Branches card', onSelect: () => insertNode('branches', at) },
     { icon: 'memoryCard', label: 'Memory tile', onSelect: () => insertAt('memory', at) },
     { icon: 'orchestrator', label: 'Orchestrator card', onSelect: () => insertAt('orchestrator', at) },
+    { icon: 'flag', label: 'Mission tile', onSelect: () => insertAt('mission', at) },
     { icon: 'monitor', label: 'Desktop app', onSelect: () => ui.set({ appPicker: { at } }) },
     { icon: 'monitor', label: 'Browser testing', onSelect: () => setBrowserTestPicker(true) },
     { icon: 'layout', label: 'Layouts', onSelect: () => togglePanel('layouts') },
@@ -1683,6 +1747,19 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
   };
 
   // ---- drops from the browser ----
+  // A drag over a place that takes files itself (lib/fileDrop.ts, the file tree) is not the
+  // board's, and such a place keeps it from the board: the board's outline goes when one is
+  // under the pointer, and at the end of any drop.
+  useEffect(() => {
+    const check = (e: Event) => {
+      if (e.type !== 'dragover' || (e.target as Element | null)?.closest?.(`[${FILE_DROP_ATTR}], .wb-tree`)) setDropHover(false);
+    };
+    const types = ['dragover', 'drop', 'dragend'] as const;
+    for (const t of types) window.addEventListener(t, check, true);
+    return () => {
+      for (const t of types) window.removeEventListener(t, check, true);
+    };
+  }, []);
   const onDragOver = (e: DragEvent) => {
     if (!Array.from(e.dataTransfer.types).includes('Files')) return;
     e.preventDefault();
@@ -1765,8 +1842,125 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
   const fitRef = useRef<boolean | null>(null);
   if (status === 'ready' && fitRef.current === null) fitRef.current = !initialViewport && state.nodes.length > 0;
   const fitOnInit = fitRef.current ?? false;
+  // A phone opens on its card list, where the canvas is skipped (content-visibility) and no card
+  // has a size: the first fit then lands at the smallest zoom with the cards off screen. Fit once
+  // more the first time the Board tab shows, unless the board has a view of its own to keep.
+  const phoneFitted = useRef(false);
+  useEffect(() => {
+    if (!phone || phoneTab !== 'board' || phoneFitted.current || !fitOnInit) return;
+    phoneFitted.current = true;
+    const t = window.setTimeout(() => void rf.fitView(FIT_OPTIONS), 80);
+    return () => window.clearTimeout(t);
+  }, [phone, phoneTab, fitOnInit, rf]);
   const moveTimer = useRef(0);
   const layerTimer = useRef(0);
+  useEffect(
+    () => () => {
+      window.clearTimeout(layerTimer.current);
+      document.documentElement.removeAttribute('data-board-moving');
+    },
+    [],
+  );
+
+  type Props = ReactFlowProps<FlowNode, FlowEdge>;
+  const onEdgesChange = useCallback(
+    (changes: EdgeChange<FlowEdge>[]) => {
+      let next: Set<string> | null = null;
+      for (const c of changes) {
+        if (c.type !== 'select') continue;
+        next ??= new Set(edgeSel);
+        if (c.selected) next.add(c.id);
+        else next.delete(c.id);
+      }
+      if (next) setEdgeSel(next);
+    },
+    [edgeSel],
+  );
+  const onEdgeClick: NonNullable<Props['onEdgeClick']> = useCallback(
+    (e, edge) => {
+      setEdgeSel(new Set([edge.id]));
+      ctl.select([]);
+      // a finger has no right-click: a tap on a line opens what right-click does
+      if (coarse) setMenu({ x: e.clientX, y: e.clientY, at: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }), ids: null, edge: edge.id });
+    },
+    [ctl, coarse, rf],
+  );
+  const onEdgeContextMenu: NonNullable<Props['onEdgeContextMenu']> = useCallback(
+    (e, edge) => {
+      e.preventDefault();
+      setEdgeSel(new Set([edge.id]));
+      setMenu({ x: e.clientX, y: e.clientY, at: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }), ids: null, edge: edge.id });
+    },
+    [rf],
+  );
+  const onConnectStart = useCallback(() => setConnecting(true), []);
+  const onNodeClick: NonNullable<Props['onNodeClick']> = useCallback(
+    (e, node) => {
+      const from = ui.get().connectFrom;
+      if (!from || node.id === from) return;
+      const fromNode = ctl.node(from);
+      if (!fromNode) {
+        ui.set({ connectFrom: null });
+        return;
+      }
+      e.stopPropagation();
+      const ok = connectTo(from, node.id);
+      // a forward from a console is one target at a time
+      if (ok && (fromNode.kind === 'terminal' || fromNode.kind === 'group')) {
+        ui.set({ connectFrom: null });
+        toast.success('Forward added: finished turns are passed on. Right-click the dashed line to change it.');
+      }
+    },
+    [ui, ctl, connectTo],
+  );
+  const onNodeDragStart: NonNullable<Props['onNodeDragStart']> = useCallback((e, _n, ns) => onDragStart(e, ns), [onDragStart]);
+  const onNodeDrag: NonNullable<Props['onNodeDrag']> = useCallback((e, _n, ns) => onDrag(e, ns), [onDrag]);
+  const onNodeContextMenu: NonNullable<Props['onNodeContextMenu']> = useCallback(
+    (e, node) => {
+      e.preventDefault();
+      const ids = ctl.selection.has(node.id) ? [...ctl.selection] : [node.id];
+      if (!ctl.selection.has(node.id)) ctl.select([node.id]);
+      openMenu(e.clientX, e.clientY, ids, sizesInMenu(e.target, ctl.node(node.id)?.kind ?? '', ids.length));
+    },
+    [ctl, openMenu],
+  );
+  const onSelectionContextMenu: NonNullable<Props['onSelectionContextMenu']> = useCallback(
+    (e) => {
+      e.preventDefault();
+      openMenu(e.clientX, e.clientY, [...ctl.selection]);
+    },
+    [ctl, openMenu],
+  );
+  const onPaneContextMenu: NonNullable<Props['onPaneContextMenu']> = useCallback(
+    (e) => {
+      e.preventDefault();
+      openMenu(e.clientX, e.clientY, null);
+    },
+    [openMenu],
+  );
+  const onPaneClick = useCallback(() => {
+    setEdgeSel(EMPTY);
+    if (ui.get().editing) ui.set({ editing: null });
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    canvasRef.current?.focus({ preventScroll: true });
+  }, [ui]);
+  const onMoveStart = useCallback(() => {
+    // Own compositor layer while the view moves: panning then just moves pixels
+    // instead of repainting every tile each frame (~10× cheaper with 100 tiles).
+    // Removed at the end so text is re-rasterised crisply at the new zoom.
+    window.clearTimeout(layerTimer.current);
+    setMoving(canvasRef.current, true);
+  }, []);
+  const onMoveEnd: NonNullable<Props['onMoveEnd']> = useCallback(
+    (_e, vp) => {
+      window.clearTimeout(layerTimer.current);
+      layerTimer.current = window.setTimeout(() => setMoving(canvasRef.current, false), 400);
+      window.clearTimeout(moveTimer.current);
+      // the focused view is this card's, not the board's
+      if (!focusedRef.current) moveTimer.current = window.setTimeout(() => saveViewport(ctl.workspaceId, vp), 300);
+    },
+    [ctl.workspaceId],
+  );
 
   return (
     <BoardEnvContext.Provider value={env}>
@@ -1807,89 +2001,28 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
             nodeTypes={NODE_TYPES}
             edges={edges}
             edgeTypes={EDGE_TYPES}
-            onEdgesChange={(changes: EdgeChange<FlowEdge>[]) => {
-              let next: Set<string> | null = null;
-              for (const c of changes) {
-                if (c.type !== 'select') continue;
-                next ??= new Set(edgeSel);
-                if (c.selected) next.add(c.id);
-                else next.delete(c.id);
-              }
-              if (next) setEdgeSel(next);
-            }}
-            onEdgeClick={(e, edge) => {
-              setEdgeSel(new Set([edge.id]));
-              ctl.select([]);
-              // a finger has no right-click: a tap on a line opens what right-click does
-              if (coarse) setMenu({ x: e.clientX, y: e.clientY, at: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }), ids: null, edge: edge.id });
-            }}
-            onEdgeContextMenu={(e, edge) => {
-              e.preventDefault();
-              setEdgeSel(new Set([edge.id]));
-              setMenu({ x: e.clientX, y: e.clientY, at: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }), ids: null, edge: edge.id });
-            }}
-            onConnectStart={() => setConnecting(true)}
+            onEdgesChange={onEdgesChange}
+            onEdgeClick={onEdgeClick}
+            onEdgeContextMenu={onEdgeContextMenu}
+            onConnectStart={onConnectStart}
             onConnectEnd={onConnectEnd}
             connectionRadius={36}
             connectionLineComponent={ConnectionWire}
-            onNodeClick={(e, node) => {
-              const from = ui.get().connectFrom;
-              if (!from || node.id === from) return;
-              const fromNode = ctl.node(from);
-              if (!fromNode) {
-                ui.set({ connectFrom: null });
-                return;
-              }
-              e.stopPropagation();
-              const ok = connectTo(from, node.id);
-              // a forward from a console is one target at a time
-              if (ok && (fromNode.kind === 'terminal' || fromNode.kind === 'group')) {
-                ui.set({ connectFrom: null });
-                toast.success('Forward added: finished turns are passed on. Right-click the dashed line to change it.');
-              }
-            }}
+            onNodeClick={onNodeClick}
             onNodesChange={onNodesChange}
-            onNodeDragStart={(e, _n, ns) => onDragStart(e, ns)}
-            onNodeDrag={(e, _n, ns) => onDrag(e, ns)}
+            onNodeDragStart={onNodeDragStart}
+            onNodeDrag={onNodeDrag}
             onNodeDragStop={onDragStop}
-            onSelectionDragStart={(e, ns) => onDragStart(e, ns)}
-            onSelectionDrag={(e, ns) => onDrag(e, ns)}
+            onSelectionDragStart={onDragStart}
+            onSelectionDrag={onDrag}
             onSelectionDragStop={onDragStop}
             onNodeDoubleClick={onNodeDoubleClick}
-            onNodeContextMenu={(e, node) => {
-              e.preventDefault();
-              const ids = ctl.selection.has(node.id) ? [...ctl.selection] : [node.id];
-              if (!ctl.selection.has(node.id)) ctl.select([node.id]);
-              openMenu(e.clientX, e.clientY, ids, sizesInMenu(e.target, ctl.node(node.id)?.kind ?? '', ids.length));
-            }}
-            onSelectionContextMenu={(e) => {
-              e.preventDefault();
-              openMenu(e.clientX, e.clientY, [...ctl.selection]);
-            }}
-            onPaneContextMenu={(e) => {
-              e.preventDefault();
-              openMenu(e.clientX, e.clientY, null);
-            }}
-            onPaneClick={() => {
-              setEdgeSel(EMPTY);
-              if (ui.get().editing) ui.set({ editing: null });
-              (document.activeElement as HTMLElement | null)?.blur?.();
-              canvasRef.current?.focus({ preventScroll: true });
-            }}
-            onMoveStart={() => {
-              // Own compositor layer while the view moves: panning then just moves pixels
-              // instead of repainting every tile each frame (~10× cheaper with 100 tiles).
-              // Removed at the end so text is re-rasterised crisply at the new zoom.
-              window.clearTimeout(layerTimer.current);
-              canvasRef.current?.classList.add('is-moving');
-            }}
-            onMoveEnd={(_e, vp) => {
-              window.clearTimeout(layerTimer.current);
-              layerTimer.current = window.setTimeout(() => canvasRef.current?.classList.remove('is-moving'), 400);
-              window.clearTimeout(moveTimer.current);
-              // the focused view is this card's, not the board's
-              if (!focusedRef.current) moveTimer.current = window.setTimeout(() => saveViewport(ctl.workspaceId, vp), 300);
-            }}
+            onNodeContextMenu={onNodeContextMenu}
+            onSelectionContextMenu={onSelectionContextMenu}
+            onPaneContextMenu={onPaneContextMenu}
+            onPaneClick={onPaneClick}
+            onMoveStart={onMoveStart}
+            onMoveEnd={onMoveEnd}
             defaultViewport={initialViewport}
             fitView={fitOnInit}
             fitViewOptions={FIT_OPTIONS}
@@ -1912,7 +2045,7 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
             panActivationKeyCode={null}
             nodeDragThreshold={2}
             colorMode="dark"
-            proOptions={{ hideAttribution: true }}
+            proOptions={PRO_OPTIONS}
           >
             <Background variant={BackgroundVariant.Dots} gap={24} size={1.5} />
             <Panel position="bottom-left" className="bl-panel">
@@ -1924,7 +2057,7 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
               zoomable
               nodeColor={minimapColor}
               nodeBorderRadius={8}
-              style={{ width: MINIMAP_W, height: MINIMAP_H }}
+              style={MINIMAP_STYLE}
               ariaLabel="Board overview"
             />
             {guides.length > 0 && (
@@ -2113,6 +2246,31 @@ function BoardCanvas({ ctl, project, focusSession }: { ctl: BoardController; pro
         {handoff && <HandoffDialog sessionId={handoff} workspaceId={ctl.workspaceId} projectId={project.id} onClose={() => ui.set({ handoff: null })} />}
         {panel === 'git' && <GitPanel project={project} workspaceId={ctl.workspaceId} onClose={() => ui.set({ panel: null })} openEditor={(placement) => shownCard(openCode({ placement, rootOk: true }))} ui={ui} />}
         {panel === 'diagrams' && <DiagramsPanel ctl={ctl} project={project} viewCenter={viewCenter} reveal={revealRect} onClose={() => ui.set({ panel: null })} />}
+        {panel === 'chats' && (
+          <ChatsPanel
+            ctl={ctl}
+            project={project}
+            compact={compact}
+            onClose={() => ui.set({ panel: null })}
+            onResume={(chat) => ui.set({ resumeChat: { chat } })}
+            onOpenThread={openLeadThread}
+          />
+        )}
+        {resumeChat && (
+          <ResumeDialog
+            chat={resumeChat.chat}
+            project={project}
+            workspaceId={ctl.workspaceId}
+            at={resumeAt(resumeChat.chat)}
+            onClose={() => ui.set({ resumeChat: null })}
+            onResumed={(s) => {
+              // the new console's tile comes with the hub's board ops: select it (frame it on narrow screens)
+              if (compact && ui.get().panel === 'chats') ui.set({ panel: null });
+              pendingFocus.current = { sessionId: s.id, frame: compact };
+              focusPending();
+            }}
+          />
+        )}
         {diagramRuns.length > 0 && <DrawingCards ctl={ctl} viewCenter={viewCenter} reveal={revealRect} />}
         {studio?.kind === 'documents' && (
           <DocumentsStudio

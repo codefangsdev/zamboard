@@ -4,7 +4,8 @@
 
 import { useMemo, useSyncExternalStore } from 'react';
 import { api, openEventsSocket, type ReconnectingSocket } from './api';
-import type { Device, HubEvent, Machine, Profile, Project, ProjectGroup, Session, SessionStatusFrame, Settings } from './lib/types';
+import type { Device, HubEvent, Machine, Profile, Project, ProjectBadge, ProjectGroup, Session, SessionStatusFrame, Settings } from './lib/types';
+import { netClosed, netOpened, netPong } from './net/latency';
 
 export interface LiveState {
   sessions: Record<string, Session>;
@@ -12,6 +13,7 @@ export interface LiveState {
   devices: Record<string, Device>;
   projects: Record<string, Project>;
   projectGroups: Record<string, ProjectGroup>;
+  projectBadges: Record<string, ProjectBadge>;
   /** Projects have been received at least once (snapshot or REST). */
   projectsReady: boolean;
   /** Archived projects (API-board §1): kept apart, so that no list or picker of the active ones shows them. */
@@ -37,6 +39,7 @@ const EMPTY: LiveState = {
   devices: {},
   projects: {},
   projectGroups: {},
+  projectBadges: {},
   projectsReady: false,
   archivedProjects: {},
   archivedProjectsReady: false,
@@ -51,10 +54,10 @@ const EMPTY: LiveState = {
 
 
 
-/** Whether two records from the hub hold the same values (nested ones compared as JSON). */
-export function sameRecord(a: object, b: object): boolean {
-  const ka = Object.keys(a);
-  if (ka.length !== Object.keys(b).length) return false;
+/** Whether two records from the hub hold the same values (nested ones compared as JSON), but for the key skip. */
+export function sameRecord(a: object, b: object, skip?: string): boolean {
+  const ka = Object.keys(a).filter((k) => k !== skip);
+  if (ka.length !== Object.keys(b).filter((k) => k !== skip).length) return false;
   for (const k of ka) {
     const x = (a as Record<string, unknown>)[k];
     const y = (b as Record<string, unknown>)[k];
@@ -63,6 +66,12 @@ export function sameRecord(a: object, b: object): boolean {
     if (JSON.stringify(x) !== JSON.stringify(y)) return false;
   }
   return true;
+}
+
+function revsOf(list: Session[] | null | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const s of list ?? []) if (s.rev !== undefined) out.set(s.id, s.rev);
+  return out;
 }
 
 function byId<T extends { id: string }>(list: T[] | null | undefined): Record<string, T> {
@@ -91,6 +100,8 @@ class LiveStore {
   private listeners = new Set<Listener>();
   private eventListeners = new Set<EventListener>();
   private socket: ReconnectingSocket | null = null;
+  /** The newest Session.rev the hub gave of each console. */
+  private revs = new Map<string, number>();
 
   getState = (): LiveState => this.state;
 
@@ -116,13 +127,22 @@ class LiveStore {
   connect() {
     if (this.socket) return;
     this.socket = openEventsSocket({
-      onStateChange: (s) => this.set({ connected: s === 'open' }),
+      onStateChange: (s) => {
+        this.set({ connected: s === 'open' });
+        // the round trip to the hub (net/latency.ts) is timed over this socket
+        if (s === 'open' && this.socket) netOpened(this.socket);
+        else netClosed();
+      },
       onMessage: (ev) => {
         if (typeof ev.data !== 'string') return;
-        let msg: HubEvent;
+        let msg: HubEvent | { type: 'pong'; id: number };
         try {
-          msg = JSON.parse(ev.data) as HubEvent;
+          msg = JSON.parse(ev.data) as HubEvent | { type: 'pong'; id: number };
         } catch {
+          return;
+        }
+        if (msg.type === 'pong') {
+          netPong(Number(msg.id));
           return;
         }
         this.apply(msg);
@@ -134,6 +154,7 @@ class LiveStore {
   reset() {
     this.socket?.close();
     this.socket = null;
+    netClosed();
     this.state = EMPTY;
     this.listeners.forEach((l) => l());
   }
@@ -141,12 +162,14 @@ class LiveStore {
   apply(ev: HubEvent) {
     switch (ev.type) {
       case 'snapshot':
+        this.revs = revsOf(ev.sessions);
         this.set({
           sessions: byId(ev.sessions),
           machines: activeById(ev.machines),
           devices: byId(ev.devices),
           ...(ev.projects !== undefined ? { projects: activeById(ev.projects), projectsReady: true } : {}),
           ...(ev.projectGroups !== undefined ? { projectGroups: byId(ev.projectGroups) } : {}),
+          ...(ev.projectBadges !== undefined ? { projectBadges: byId(ev.projectBadges) } : {}),
           ready: true,
         });
         break;
@@ -158,6 +181,9 @@ class LiveStore {
         break;
       case 'projectGroups':
         this.set({ projectGroups: byId(ev.groups) });
+        break;
+      case 'projectBadges':
+        this.set({ projectBadges: byId(ev.badges) });
         break;
       case 'projects':
         void this.refreshProjects();
@@ -208,6 +234,7 @@ class LiveStore {
   /** Seed from REST before the first snapshot arrives. */
   seedSessions(list: Session[]) {
     if (this.state.ready) return;
+    this.revs = revsOf(list);
     this.set({ sessions: byId(list), ready: true });
   }
   setSettings(settings: Settings) {
@@ -234,10 +261,16 @@ class LiveStore {
   }
 
   upsertSession(s: Session) {
+    if (s.rev !== undefined) {
+      // a reply can come after an event about a later change (a NextCode console is ready
+      // before the reply that made it goes out): the older record would undo it
+      if (s.rev < (this.revs.get(s.id) ?? 0)) return;
+      this.revs.set(s.id, s.rev);
+    }
     // A change comes twice, as the console socket's status frame and as the hub's session event:
     // the second one changes nothing and re-renders nothing.
     const cur = this.state.sessions[s.id];
-    if (cur && sameRecord(cur, s)) return;
+    if (cur && sameRecord(cur, s, 'rev')) return;
     this.set({ sessions: { ...this.state.sessions, [s.id]: s } });
   }
   /** Apply a status frame from a session socket; no-op if nothing changed. */
@@ -264,7 +297,8 @@ class LiveStore {
       cur.active === next.active
     )
       return;
-    this.upsertSession(next);
+    // live, so newer than any record: not held to Session.rev as a reply is
+    this.set({ sessions: { ...this.state.sessions, [id]: next } });
   }
   removeSession(id: string) {
     const next = without(this.state.sessions, id);
@@ -294,6 +328,10 @@ class LiveStore {
   }
   /** An archived one moves to the archived list, a restored one back. */
   upsertProject(p: Project) {
+    // an event that repeats the project as it is would re-render every board tile showing it
+    const [mine, other] = p.archivedAt ? [this.state.archivedProjects, this.state.projects] : [this.state.projects, this.state.archivedProjects];
+    const cur = mine[p.id];
+    if (cur && !(p.id in other) && sameRecord(cur, p)) return;
     if (p.archivedAt) {
       this.set({ projects: without(this.state.projects, p.id), archivedProjects: { ...this.state.archivedProjects, [p.id]: p } });
       return;
@@ -346,6 +384,13 @@ class LiveStore {
   }
   upsertProjectGroup(g: ProjectGroup) {
     this.set({ projectGroups: { ...this.state.projectGroups, [g.id]: g } });
+  }
+  upsertProjectBadge(b: ProjectBadge) {
+    this.set({ projectBadges: { ...this.state.projectBadges, [b.id]: b } });
+  }
+  removeProjectBadge(id: string) {
+    const next = without(this.state.projectBadges, id);
+    if (next !== this.state.projectBadges) this.set({ projectBadges: next });
   }
   removeProjectGroup(id: string) {
     const next = without(this.state.projectGroups, id);
@@ -416,13 +461,22 @@ export function useSessions(): Session[] {
  * are added or removed, not on every status/busy update.
  */
 export function useSessionIds(): string[] {
-  const key = useSlice((s) =>
-    Object.values(s.sessions)
+  const key = useSlice((s) => sessionIdsKey(s.sessions));
+  return useMemo(() => (key ? key.split('\n') : []), [key]);
+}
+
+// one sort per sessions record, not one per subscriber on every notify
+let idsKeyOf: Record<string, Session> | null = null;
+let idsKey = '';
+function sessionIdsKey(rec: Record<string, Session>): string {
+  if (rec !== idsKeyOf) {
+    idsKey = Object.values(rec)
       .sort(byCreation)
       .map((x) => x.id)
-      .join('\n'),
-  );
-  return useMemo(() => (key ? key.split('\n') : []), [key]);
+      .join('\n');
+    idsKeyOf = rec;
+  }
+  return idsKey;
 }
 
 /** Machines with "local" first, then by name. */
@@ -475,19 +529,43 @@ export function useArchivedMachines(): Machine[] {
   return useMemo(() => Object.values(rec).sort((a, b) => a.name.localeCompare(b.name)), [rec]);
 }
 
+/** The badges, A to Z. */
+export function useProjectBadges(): ProjectBadge[] {
+  const rec = useSlice((s) => s.projectBadges);
+  return useMemo(() => Object.values(rec).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })), [rec]);
+}
+
+/** The badge a project carries, or undefined. */
+export function useBadgeOf(p: { badgeId?: string }): ProjectBadge | undefined {
+  // the cover also renders to static markup (its tests), which needs a server snapshot
+  const get = () => (p.badgeId ? store.getState().projectBadges[p.badgeId] : undefined);
+  return useSyncExternalStore(store.subscribe, get, get);
+}
+
 export function useProjectGroups(): ProjectGroup[] {
   const rec = useSlice((s) => s.projectGroups);
   return useMemo(() => Object.values(rec), [rec]);
 }
 
+// the editor's own terminals are the user's shells; an agent there counts
+const isRunning = (s: Session) => (!s.panel || s.agentKind === 'agent') && (s.status === 'running' || s.status === 'starting');
+
 /** Sessions that are currently running (live chip). */
 export function useRunningSessions(): Session[] {
   const rec = useSlice((s) => s.sessions);
-  return useMemo(
-    // the editor's own terminals are the user's shells; an agent there counts
-    () => Object.values(rec).filter((s) => (!s.panel || s.agentKind === 'agent') && (s.status === 'running' || s.status === 'starting')).sort(byCreation),
-    [rec],
-  );
+  return useMemo(() => Object.values(rec).filter(isRunning).sort(byCreation), [rec]);
+}
+
+/**
+ * How many running sessions `keep` takes. A number, so that a busy agent's ~1/s session events
+ * re-render a count only when it changes.
+ */
+export function useRunningCount(keep: (s: Session) => boolean = () => true): number {
+  return useSlice((s) => {
+    let n = 0;
+    for (const x of Object.values(s.sessions)) if (isRunning(x) && keep(x)) n++;
+    return n;
+  });
 }
 
 /** Agents whose process the hub ended to free memory (ROADMAP #50). */

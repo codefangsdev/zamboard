@@ -37,7 +37,26 @@ export function hubEnv(root: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CODEX_HOME: join(home, '.codex'), PATH: `${join(root, 'tools')}:${process.env.PATH ?? ''}` };
   delete env.NEXTBOARD_HOME;
   delete env.NEXTBOARD_INSTANCE;
+  // never a real model: no key, provider address or agent session of the shell running the tests
+  // reaches the hub, whose hidden runs and lead would otherwise use them
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|CLAUDE|CODEX|GEMINI|OPENROUTER)_/.test(k) || k === 'CLAUDECODE') delete env[k];
   return env;
+}
+
+/**
+ * Ends what the run's hub started outside itself and left running: the web tiles' browsers and
+ * their displays (sway, wayvnc, Chrome), which live in scopes of their own and outlive the hub.
+ * Every one names the run's folder on its command line; nothing else does once the hub is gone.
+ */
+async function stopLeftovers(root: string) {
+  for (const sig of ['-TERM', '-KILL']) {
+    try {
+      execFileSync('pkill', [sig, '-f', root], { stdio: 'ignore' });
+    } catch {
+      return; // none left (pkill exits 1)
+    }
+    await new Promise((done) => setTimeout(done, 1500));
+  }
 }
 
 /** Ends what the fake systemctl started in this scratch home: the instances a test created. */
@@ -97,13 +116,14 @@ export default async function globalSetup() {
   const base = `http://127.0.0.1:${PORT}`;
 
   // `timeout` so that a run killed halfway leaves no hub behind on a shared machine.
-  const hub: ChildProcess = spawn('timeout', ['1800', bin, 'serve', '--listen', `127.0.0.1:${PORT}`, '--data-dir', data], { env, stdio: ['ignore', log, log] });
+  const hub: ChildProcess = spawn('timeout', ['3600', bin, 'serve', '--listen', `127.0.0.1:${PORT}`, '--data-dir', data], { env, stdio: ['ignore', log, log] });
   // Only once it is gone: a hub still stopping writes the folder back.
   const stop = async () => {
     const gone = new Promise((done) => hub.once('exit', done));
     hub.kill('SIGTERM');
     await Promise.race([gone, new Promise((done) => setTimeout(done, 8000))]);
     await stopFakeUnits(home);
+    await stopLeftovers(root);
     // the hub's log outlives the run: a hub that died halfway leaves only refused connections
     try {
       copyFileSync(join(root, 'hub.log'), join(tmpdir(), `nextboard-e2e-hub-${PORT}.log`));
@@ -128,6 +148,14 @@ export default async function globalSetup() {
     if (!code) throw new Error(`no setup code in: ${link}`);
     const setup = await ctx.post('/api/setup', { data: { code, password: 'rahasia123', hubName: 'devbox' } });
     if (!setup.ok()) throw new Error(`setup: ${setup.status()}`);
+    // the lead never thinks in these tests: a mission's wake or a plain order would start the
+    // planner CLI, and this host may have a real one on PATH
+    const off = await ctx.patch('/api/settings', { data: { commands: { planner: 'off' } } });
+    if (!off.ok()) throw new Error(`planner off: ${off.status()}`);
+    // opening a project goes to its board, as the tests were written for: a new hub asks Board or
+    // Code (DESIGN.md §3.19). code-view.spec.ts sets it back to asking for its own tests.
+    const board = await ctx.patch('/api/settings', { data: { ui: { openProjectsIn: 'board' } } });
+    if (!board.ok()) throw new Error(`open projects in board: ${board.status()}`);
     const agent = await ctx.post('/api/agents', { data: { id: 'fakecli', name: 'Fake CLI', command: FAKE_AGENT, base: 'codex' } });
     if (!agent.ok()) throw new Error(`agent: ${agent.status()}`);
     const worker = await ctx.post('/api/agents', { data: { id: 'fakeworker', name: 'Fake Worker', command: FAKE_WORKER } });

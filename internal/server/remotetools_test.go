@@ -199,6 +199,20 @@ func TestAgentWorksOnServer(t *testing.T) {
 			return err == nil && strings.Contains(string(conf), h.srv.st.Path("agents", "remote"))
 		})
 	}
+	// and, explicitly, the very folder this console's CLI runs in: a CLI version that reads a
+	// folder's own entry does not ask either
+	trusted := func(folder string) bool {
+		b, err := os.ReadFile(h.srv.st.Path("agents", "claude", ".claude.json"))
+		var doc struct {
+			Projects map[string]struct {
+				Trusted bool `json:"hasTrustDialogAccepted"`
+			} `json:"projects"`
+		}
+		return err == nil && json.Unmarshal(b, &doc) == nil && doc.Projects[folder].Trusted
+	}
+	waitTrue(t, "the console's own folder trusted", 10*time.Second, func() bool {
+		return trusted(in["cwd"].(string)) && trusted(h.srv.st.Path("agents", "remote"))
+	})
 	var argv, env string
 	waitTrue(t, "the CLI started", 20*time.Second, func() bool {
 		a, _ := os.ReadFile(filepath.Join(dir, "argv"))
@@ -297,7 +311,8 @@ func TestAgentWorksOnServer(t *testing.T) {
 	for _, x := range out["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, x.(map[string]any)["name"].(string))
 	}
-	if strings.Join(names, ",") != "read_file,write_file,edit_file,grep,glob,bash,bash_output,bash_kill,memory_search,memory_read,memory_save,memory_move" {
+	if strings.Join(names, ",") != "read_file,write_file,edit_file,grep,glob,bash,bash_output,bash_kill,memory_search,memory_read,memory_save,memory_move,"+
+		"mission_read,team_ask,team_reply,team_update,mission_doc,mission_report,board_diagram" {
 		t.Fatalf("tools %v", names)
 	}
 	if _, out := rpc(token, "no/such", nil); out["error"] == nil {
@@ -638,7 +653,8 @@ func TestProjectMemoryAcrossCLIs(t *testing.T) {
 	}
 	// Its folder holds the memory, the pages it looks up through the hub, like
 	// every other CLI, and looking something up needs no approval.
-	for _, want := range []string{"--mcp-config\n", "--allowedTools\nmcp__nextboard__memory_search,mcp__nextboard__memory_read,mcp__nextboard__credential_list,mcp__nextboard__credential_run,mcp__nextboard__credential_result\n"} {
+	for _, want := range []string{"--mcp-config\n", "--allowedTools\nmcp__nextboard__memory_search,mcp__nextboard__memory_read,mcp__nextboard__mission_read,mcp__nextboard__credential_list,mcp__nextboard__credential_run,mcp__nextboard__credential_result," +
+		"mcp__nextboard__db_connections,mcp__nextboard__db_schema,mcp__nextboard__db_table,mcp__nextboard__db_query,mcp__nextboard__db_explain,mcp__nextboard__db_execute,mcp__nextboard__db_result,mcp__nextboard__redis_scan,mcp__nextboard__redis_get,mcp__nextboard__redis_command\n"} {
 		if !strings.Contains(argv, want) {
 			t.Fatalf("no %q in:\n%s", want, argv)
 		}
@@ -659,7 +675,7 @@ func TestProjectMemoryAcrossCLIs(t *testing.T) {
 		return resp.StatusCode, out
 	}
 	st, out := rpc(cid, envOf(env, "NB_TOKEN"), "tools/list", nil)
-	if n := len(out["result"].(map[string]any)["tools"].([]any)); st != 200 || n != 5 { // four memory tools plus browser_test
+	if n := len(out["result"].(map[string]any)["tools"].([]any)); st != 200 || n != 12 { // 4 memory tools, 6 team tools, board_diagram, browser_test
 		t.Fatalf("claude endpoint %d: %v", st, out)
 	}
 	_, out = rpc(cid, envOf(env, "NB_TOKEN"), "tools/call", map[string]any{"name": "memory_search", "arguments": map[string]any{"query": "database"}})
@@ -690,8 +706,8 @@ func TestProjectMemoryAcrossCLIs(t *testing.T) {
 	}
 	tok := envOf(env, "NB_TOKEN")
 	_, out = rpc(xid, tok, "tools/list", nil)
-	if n := len(out["result"].(map[string]any)["tools"].([]any)); n != 5 {
-		t.Fatalf("memory and browser tools: %v", out)
+	if n := len(out["result"].(map[string]any)["tools"].([]any)); n != 12 {
+		t.Fatalf("memory, team and board and browser tools only: %v", out)
 	}
 	_, out = rpc(xid, tok, "tools/call", map[string]any{"name": "bash", "arguments": map[string]any{"command": "true"}})
 	if !strings.Contains(fmt.Sprint(out), "This PC") {

@@ -592,10 +592,13 @@ func (m *SSH) openForward(c *ssh.Client, gen int) {
 	m.mu.Unlock()
 	var ln net.Listener
 	var err error
-	if last > 0 {
-		ln, err = c.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(last)))
+	for _, p := range forwardPorts(last) {
+		if ln, err = c.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p))); err == nil {
+			break
+		}
 	}
 	if ln == nil {
+		// every port of the range is taken on that server: any free one, so agents still report
 		ln, err = c.Listen("tcp", "127.0.0.1:0")
 	}
 	m.mu.Lock()
@@ -618,8 +621,69 @@ func (m *SSH) openForward(c *ssh.Client, gen int) {
 	}
 	m.fwd.ln, m.fwd.gen, m.fwd.port, m.fwd.lastPort, m.fwd.err = ln, gen, port, port, ""
 	m.mu.Unlock()
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
+	// Anyone on that server can reach its loopback: a marker without the console's token is
+	// dropped (HookHandler), and here a flood costs little: a few connections at a time, small
+	// headers, short timeouts, none kept open idle.
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
+		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8 << 10}
+	go func() { _ = srv.Serve(limitListener(ln, forwardConns)) }()
+}
+
+// The hook forward listens on the server's loopback in this range, so `ss -ltnp` or `lsof` there
+// tells a hub's port at a glance (65500–65535): above Linux's ephemeral ports (32768–60999) and
+// what services listen on, one port per hub connection to that server (each server has its own). The last port comes first, so tmux sessions started before
+// a reconnect keep a working NB_HOOK_URL; a port already taken is skipped.
+const (
+	forwardPortFirst = 65500
+	forwardPortLast  = 65535
+	// forwardConns bounds the hook connections served at once on one forward.
+	forwardConns = 8
+)
+
+// forwardPorts is the order the forward tries ports in: the last one, then the range.
+func forwardPorts(last int) []int {
+	out := make([]int, 0, forwardPortLast-forwardPortFirst+2)
+	if last > 0 {
+		out = append(out, last)
+	}
+	for p := forwardPortFirst; p <= forwardPortLast; p++ {
+		if p != last {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// limitListener accepts at most n connections at a time; the rest wait in Accept.
+func limitListener(ln net.Listener, n int) net.Listener {
+	return &limitedListener{Listener: ln, sem: make(chan struct{}, n)}
+}
+
+type limitedListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limitedListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitedConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
 }
 
 // dropForwardLocked closes the forward listener (connection gone).
@@ -1122,6 +1186,50 @@ func (m *SSH) TmuxHas(ctx context.Context, name string) (bool, error) {
 		return false, err
 	}
 	return strings.Contains(out, "__NB_YES__"), nil
+}
+
+// MaxTmuxScroll bounds the lines one TmuxScroll moves.
+const MaxTmuxScroll = 60
+
+// TmuxScroll scrolls tmux session name by n lines, up when n < 0, as a mouse wheel would in a
+// terminal of its own. The hub's tmux draws on the alternate screen, which has no scrollback in
+// the browser, so xterm.js turned the wheel into ↑/↓ and a shell paged its command history. Here:
+// up enters copy mode (-e: it ends by itself at the bottom) and scrolls the history; down scrolls
+// back while in copy mode, else does nothing; while a program in the session uses the alternate
+// screen itself (vim, less), Up or Down keys go to it, as the wheel sent before. tmux's options
+// are not touched.
+func (m *SSH) TmuxScroll(ctx context.Context, name string, n int) error {
+	script, err := tmuxScrollScript(name, n)
+	if err != nil || script == "" {
+		return err
+	}
+	_, err = m.Exec(ctx, loginWrap(script))
+	return err
+}
+
+// tmuxScrollScript is the shell script of TmuxScroll; "" when there is nothing to do.
+func tmuxScrollScript(name string, n int) (string, error) {
+	if !tmuxNameRe.MatchString(name) {
+		return "", fmt.Errorf("invalid tmux session name: %q", name)
+	}
+	k := min(max(n, -n), MaxTmuxScroll)
+	if k == 0 {
+		return "", nil
+	}
+	t := Quote(name)
+	key, cmd := "Up", "scroll-up"
+	if n > 0 {
+		key, cmd = "Down", "scroll-down"
+	}
+	scroll := strings.TrimPrefix(strings.Repeat(` \; send-keys -X -t `+t+` `+cmd, k), ` \; `)
+	flag := func(f string) string { return `[ "$(tmux display-message -p -t ` + t + ` '#{` + f + `}')" = 1 ]` }
+	script := `if ` + flag("alternate_on") + `; then tmux send-keys -t ` + t + strings.Repeat(" "+key, k) + `; `
+	if n < 0 {
+		script += `else tmux copy-mode -e -t ` + t + ` \; ` + scroll + `; fi`
+	} else {
+		script += `elif ` + flag("pane_in_mode") + `; then tmux ` + scroll + `; fi`
+	}
+	return script, nil
 }
 
 // Foreground asks ps for the terminal's foreground process group of the

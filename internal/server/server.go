@@ -23,13 +23,16 @@ import (
 	"github.com/azamrizki/nextboard/internal/board"
 	"github.com/azamrizki/nextboard/internal/config"
 	"github.com/azamrizki/nextboard/internal/connlog"
+	"github.com/azamrizki/nextboard/internal/dbx"
 	"github.com/azamrizki/nextboard/internal/delivery"
 	"github.com/azamrizki/nextboard/internal/gui"
+	"github.com/azamrizki/nextboard/internal/hostres"
 	"github.com/azamrizki/nextboard/internal/idelink"
 	"github.com/azamrizki/nextboard/internal/instance"
 	"github.com/azamrizki/nextboard/internal/jobs"
 	"github.com/azamrizki/nextboard/internal/machine"
 	"github.com/azamrizki/nextboard/internal/mcpreg"
+	"github.com/azamrizki/nextboard/internal/nextcode/kit"
 	"github.com/azamrizki/nextboard/internal/orch"
 	"github.com/azamrizki/nextboard/internal/preview"
 	"github.com/azamrizki/nextboard/internal/profiles"
@@ -91,17 +94,26 @@ type Server struct {
 	ide                 *idelink.Hub
 	profiles            *profiles.Store
 	mcp                 *mcpreg.Store
-	providers           *providers.Store
-	spend               spendCache
-	jobs                *jobs.Manager
-	hubUpdate           hubUpdater
-	deliver             *delivery.Engine
-	orch                *orch.Service
-	attn                *attentionRing
-	events              *Broker
-	conns               *connRegistry
-	dev                 bool
-	devWeb              int // Vite port accepted in dev mode
+	// ncKit is NextCode's skills and memory (docs/API-agents.md §30, Clean NextCode).
+	ncKit *kit.Kit
+	// subTokens are the tokens of NextCode's sub-agents at work: token → their console's id
+	// (nextcode_agents.go). A sub-agent reaches the hub's tools with one, with no sub-agents.
+	subTokens sync.Map
+	providers *providers.Store
+	// dbs is the database browser (h_db.go, docs/API-db.md); dbReqs the agents' writes waiting
+	// for the owner's approval
+	dbs       *dbx.Service
+	dbReqs    *dbRequests
+	spend     spendCache
+	jobs      *jobs.Manager
+	hubUpdate hubUpdater
+	deliver   *delivery.Engine
+	orch      *orch.Service
+	attn      *attentionRing
+	events    *Broker
+	conns     *connRegistry
+	dev       bool
+	devWeb    int // Vite port accepted in dev mode
 
 	listen       string
 	statusListen string
@@ -131,6 +143,10 @@ type Server struct {
 	hookLn  net.Listener
 	hookURL string
 
+	// host reads This PC (host.go); hostAlerts says whether it was told it runs hot.
+	host       *hostres.Sampler
+	hostAlerts hostAlertState
+
 	// gitPrev is the Phase 7 git service and preview proxy (gitpreview.go).
 	gitPrev *gitPreview
 	review  *review.Manager
@@ -144,6 +160,8 @@ type Server struct {
 	art *artState
 	// roots are the projects' root folders, where root consoles work (roots.go).
 	roots *rootDirs
+	// chats is the index of agent conversations per project (chats.go); nil when it could not open.
+	chats *chatHub
 }
 
 // New loads all state from the data directory.
@@ -206,6 +224,10 @@ func New(opts Options) (_ *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	dbStore, err := dbx.Open(st, box)
+	if err != nil {
+		return nil, err
+	}
 	connLog, err := connlog.Open(st.Path("logs"))
 	if err != nil {
 		log.Printf("connection log not available: %v", err)
@@ -216,6 +238,12 @@ func New(opts Options) (_ *Server, err error) {
 	}
 	mgr := session.NewManager(st, reg)
 	mgr.Settings, mgr.Profiles = sets.View, profs
+	// NextCode's own engine runs as this program (`nextboard nextcode-agent`)
+	if self, err := os.Executable(); err == nil {
+		mgr.SelfPath = self
+	} else {
+		log.Printf("NextCode's own engine cannot start: %v", err)
+	}
 	mgr.Frozen = projects.IsArchived // an archived project's consoles stay as they are
 	if err := mgr.Load(); err != nil {
 		return nil, err
@@ -223,7 +251,7 @@ func New(opts Options) (_ *Server, err error) {
 	s := &Server{
 		st: st, dataLock: lock, cfg: cfg, auth: as, machines: reg, sessions: mgr, connLog: connLog,
 		projects: projects, boards: board.NewManager(st),
-		mcp: mcpServers, providers: provs, agents: mgr.Agents, settings: sets, extensions: studio.NewExtensions(st.Path("extensions")), profiles: profs, jobs: jobs.NewManager(st, reg.Host), attn: newAttentionRing(),
+		mcp: mcpServers, ncKit: kit.New(st.Path("nextcode")), providers: provs, dbs: dbx.NewService(dbStore), dbReqs: newDBRequests(), agents: mgr.Agents, settings: sets, extensions: studio.NewExtensions(st.Path("extensions")), profiles: profs, jobs: jobs.NewManager(st, reg.Host), attn: newAttentionRing(),
 		events: NewBroker(), conns: newConnRegistry(), dev: opts.Dev, devWeb: cmp.Or(opts.DevWebPort, 5173),
 		listen:       cfg.Listen,
 		statusListen: cfg.StatusListen,
@@ -248,12 +276,15 @@ func New(opts Options) (_ *Server, err error) {
 	s.setupStudio()
 	s.setupGUI()
 	s.setupAttachments()
+	s.setupChats()
 	s.roots.Prune()
 	s.setupVault()
 	s.passkeysAtStart()
+	s.setupHost(opts.DataDir)
 	if err := s.setupUptime(); err != nil {
 		return nil, err
 	}
+	s.dbs.Machine = s.machines.Host
 	if err := s.migrate(); err != nil {
 		return nil, fmt.Errorf("migrating projects: %w", err)
 	}
@@ -429,6 +460,7 @@ func (s *Server) Run(ctx context.Context, opts Options) error {
 	s.startOrchestration()
 	s.startStudio()
 	s.uptime.Start()
+	s.dbs.Start()
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
@@ -436,6 +468,7 @@ func (s *Server) Run(ctx context.Context, opts Options) error {
 	defer stopStatus()
 	go s.watchBudgets(ctx)
 	go s.returnMemory(ctx)
+	go s.runHost(ctx)
 
 	b := version.Info()
 	log.Printf("NextBoard %s (%s, commit %s, built %s) running at http://%s", b.Version, b.Channel, b.Commit, orUnknown(b.BuiltAt), s.listen)
@@ -465,6 +498,7 @@ func (s *Server) Run(ctx context.Context, opts Options) error {
 
 func (s *Server) shutdown() {
 	s.uptime.Close()
+	s.dbs.Close()
 	s.stopOrchestration()
 	s.closeGitPreview()
 	s.closeStudio()
@@ -610,13 +644,19 @@ func (s *Server) startHookListener() error {
 // ensureAgentHomes gives every built-in agent with a config folder its state
 // folder in the NextBoard data folder and makes it the default once, so the
 // agents share one login and memory and the user's own CLI setup stays apart.
-// A default the user turned off later stays off.
+// A default the user turned off later stays off. NextCode gets its own, apart from Claude
+// Code's: its own login and memory (docs/API-agents.md §30). NextCode's own engine has no login,
+// so no home.
 func (s *Server) ensureAgentHomes() error {
 	for _, a := range s.agents.All() {
-		if a.Kind != agent.KindAgent || a.Source != agent.SourceBuiltin || a.ProfileEnv == "" {
+		if a.Kind != agent.KindAgent || a.Source != agent.SourceBuiltin || !a.TakesProfiles() {
 			continue
 		}
-		pf, created, err := s.profiles.EnsureHome(machine.LocalID, a.ID)
+		name := "NextBoard"
+		if a.Engine != "" {
+			name = a.Name // "NextCode": its own account, not Claude Code's
+		}
+		pf, created, err := s.profiles.EnsureHomeNamed(machine.LocalID, a.ID, name)
 		if err != nil {
 			return err
 		}
@@ -698,6 +738,10 @@ func bodyLimit(p string) int64 {
 		return 2 << 20 // skill content ≤ 512 KB as JSON
 	case p == "/api/vault/batch":
 		return 16 << 20 // an import, in chunks of at most this
+	case strings.HasPrefix(p, "/api/dbs/") || strings.HasSuffix(p, "/db-queries") || strings.HasSuffix(p, "/dbs"):
+		return 1 << 20 // SQL of up to 256 KB, an uploaded SSH key, as JSON
+	case p == "/api/net/upload":
+		return netUpMax // the speed test's upload, thrown away as it comes
 	case strings.HasPrefix(p, "/api/vault/items/"):
 		return 128 << 10 // one item, at most 64 KB as base64
 	case strings.HasPrefix(p, "/api/projects/") && (strings.HasSuffix(p, "/eslint") || strings.HasSuffix(p, "/git/blame")):

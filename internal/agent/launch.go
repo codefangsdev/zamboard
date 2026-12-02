@@ -83,7 +83,23 @@ type LaunchContext struct {
 	// TrustDir: WorkDir is a folder the hub made, which the CLI may trust without asking (Codex:
 	// a trusted project for this launch). "" = none.
 	TrustDir string
+	// NextCode: a NextCode console (docs/API-agents.md §30, Clean NextCode). The CLI is only the
+	// way to the model: nothing of its own setup goes in (its settings and hooks, its MCP servers
+	// and the account's connectors, its skills, commands, plugins and instructions files), and
+	// what it has is NextCode's: Prompt (for Claude Code NextCode's whole system prompt, which
+	// replaces Claude Code's; for Codex its developer instructions), MCP (the servers Settings ›
+	// NextCode gives it) and NextCodeTools.
+	NextCode bool
 }
+
+// NextCodeTools are the built-in tools a NextCode console has on Claude Code: the ones NextCode's
+// own agent has, by the same names, so a chat works the same on every account. A name the CLI
+// does not have is left out by it (TodoWrite is not in every build).
+const NextCodeTools = "Read,Write,Edit,Bash,Glob,Grep,WebFetch,WebSearch,TodoWrite,AskUserQuestion,ExitPlanMode"
+
+// NextCodeCleanEnv keeps the account's claude.ai connectors out of a NextCode launch, as
+// --strict-mcp-config does.
+var NextCodeCleanEnv = []string{"ENABLE_CLAUDEAI_MCP_SERVERS=false"}
 
 // Sandbox is a project's limit on an agent's commands (docs/API-agents.md §27): they write only
 // in the working folder, the temp folder and Write, and reach the network only with Network.
@@ -119,16 +135,26 @@ var RemoteToolNames = []string{"read_file", "write_file", "edit_file", "grep", "
 // MemoryReadTools are the hub's tools that only read, approved without asking.
 var MemoryReadTools = []string{"memory_search", "memory_read"}
 
+// MissionReadTools only read a team's mission (docs/API-orchestration.md §22), approved without
+// asking as well; the team's other tools follow the CLI's rules like memory_save.
+var MissionReadTools = []string{"mission_read"}
+
 // CredentialTools are approved without the CLI asking as well: the hub asks the owner in the
 // browser for every command that gets a value (docs/API-vault.md), so a second prompt in the
 // console would only be a click more.
 var CredentialTools = []string{"credential_list", "credential_run", "credential_result"}
 
+// DatabaseTools are approved without the CLI asking too: reads are within the connection's agent
+// access, and a write that needs the owner waits for the owner's approval in the browser
+// (docs/API-db.md, Agents).
+var DatabaseTools = []string{"db_connections", "db_schema", "db_table", "db_query", "db_explain", "db_execute", "db_result", "redis_scan", "redis_get", "redis_command"}
+
 // TakesContext reports whether the hub can hand this CLI instructions, memory
-// and tools per launch, without writing to its config.
+// and tools per launch, without writing to its config. NextCode's own agent takes the context of
+// a NextCode console (its folders, the commands that ask, the sandbox, the prompt).
 func (a Agent) TakesContext() bool {
 	switch a.CapBase() {
-	case "claude", "codex", "opencode":
+	case "claude", "codex", "opencode", "nextcode-api":
 		return true
 	}
 	return false
@@ -155,19 +181,21 @@ type contextPlan struct{ args, yolo, env []string }
 
 func planContext(a Agent, c *LaunchContext) contextPlan {
 	var p contextPlan
+	if c.NextCode {
+		if cp, ok := planNextCode(a, c); ok {
+			return cp
+		}
+	}
 	switch a.CapBase() {
 	case "claude":
 		if c.Prompt != "" {
 			p.args = append(p.args, "--append-system-prompt-file", c.PromptFile)
 		}
-		if c.AttachDir != "" {
-			p.args = append(p.args, "--add-dir", c.AttachDir)
-		}
-		if !c.Remote {
-			for _, d := range c.AddDirs {
-				p.args = append(p.args, "--add-dir", d)
-			}
-		}
+		// The attachments folder and a root's part folders (claudeAddDirs) go in through
+		// --settings as permissions.additionalDirectories, not --add-dir: since 2.1.32x Claude
+		// Code asks "Adding a new directory … Yes, add it" for every --add-dir in every new
+		// session, a second dialog after the folder trust one; a folder from settings joins the
+		// workspace the same way without it (measured with 2.1.327).
 		mcpTool := func(names []string) string {
 			out := make([]string, len(names))
 			for i, n := range names {
@@ -192,7 +220,7 @@ func planContext(a Agent, c *LaunchContext) contextPlan {
 			p.env = append(p.env, "NB_MCP="+ClaudeMCPConfig(hub, c.MCP))
 		}
 		if c.MemoryDir != "" {
-			p.args = append(p.args, "--allowedTools", mcpTool(slices.Concat(MemoryReadTools, CredentialTools)))
+			p.args = append(p.args, "--allowedTools", mcpTool(slices.Concat(MemoryReadTools, MissionReadTools, CredentialTools, DatabaseTools)))
 		}
 	case "codex":
 		p.args = append(p.args, "-c", "mcp_servers.nextboard.url="+tomlString(c.MCPURL),
@@ -236,7 +264,7 @@ func planContext(a Agent, c *LaunchContext) contextPlan {
 		if len(c.Blocked) > 0 && !c.Remote {
 			perm["bash"] = OpenCodeBash(c.Blocked)
 		}
-		for _, tool := range slices.Concat(MemoryReadTools, CredentialTools) {
+		for _, tool := range slices.Concat(MemoryReadTools, MissionReadTools, CredentialTools, DatabaseTools) {
 			perm["nextboard_"+tool] = "allow"
 		}
 		if len(c.AddDirs) > 0 && !c.Remote {
@@ -277,14 +305,60 @@ func planContext(a Agent, c *LaunchContext) contextPlan {
 		}
 		b, _ := json.Marshal(cfg)
 		p.env = append(p.env, "OPENCODE_CONFIG_CONTENT="+string(b))
+	case "nextcode-api":
+		// NextCode's own agent (This PC only): the prompt and its folders as flags of its own, the
+		// commands that ask and the sandbox for it to enforce in NB_NEXTCODE_GUARD
+		if c.Prompt != "" {
+			p.args = append(p.args, "--append-system-prompt-file", c.PromptFile)
+		}
+		if c.AttachDir != "" {
+			p.args = append(p.args, "--add-dir", c.AttachDir)
+		}
+		if !c.Remote {
+			for _, d := range c.AddDirs {
+				p.args = append(p.args, "--add-dir", d)
+			}
+		}
+		if g := nextcodeGuard(c.Blocked, c.Sandbox); g != "" {
+			p.env = append(p.env, "NB_NEXTCODE_GUARD="+g)
+		}
+		// the MCP servers Settings › NextCode gives it, their values in variables of their own
+		var mcpServers []map[string]any
+		if len(c.MCP) > 0 {
+			type v struct {
+				Name string `json:"name"`
+				Var  string `json:"var"`
+			}
+			vars := func(list []MCPVar) []v {
+				out := make([]v, len(list))
+				for i, x := range list {
+					out[i] = v{x.Name, x.Var}
+				}
+				return out
+			}
+			servers := make([]map[string]any, len(c.MCP))
+			for i, m := range c.MCP {
+				servers[i] = map[string]any{"name": m.Name, "url": m.URL, "headers": vars(m.Headers), "command": m.Command, "args": m.Args, "env": vars(m.Env)}
+			}
+			mcpServers = servers
+		}
+		// the hub's: NextCode's agent tool (its sub-agents)
+		if c.MCPURL != "" {
+			mcpServers = append(mcpServers, map[string]any{"name": "nextboard", "url": c.MCPURL,
+				"headers": []map[string]string{{"name": "Authorization", "var": "NB_TOKEN", "prefix": "Bearer "}}})
+		}
+		if len(mcpServers) > 0 {
+			b, _ := json.Marshal(mcpServers)
+			p.env = append(p.env, "NB_NEXTCODE_MCP="+string(b))
+		}
 	}
 	return p
 }
 
 // claudeSettings is the inline value of --settings: hooks, where this launch keeps
-// its auto memory, whether it signs commits, the commands that ask and the tools allowed
-// by rule. Nothing is written to any settings file.
-func claudeSettings(hooks bool, memoryDir string, noCoAuthor bool, blocked, allow []string, sandbox *Sandbox) string {
+// its auto memory, whether it signs commits, the folders it works in besides its own, the
+// commands that ask and the tools allowed by rule. Nothing is written to any settings file.
+func claudeSettings(hooks bool, memoryDir string, noCoAuthor bool, blocked, allow, dirs []string, sandbox *Sandbox) string {
 	v := map[string]any{}
 	if sb := sandbox; sb != nil {
 		s := map[string]any{"enabled": true,
@@ -296,8 +370,11 @@ func claudeSettings(hooks bool, memoryDir string, noCoAuthor bool, blocked, allo
 		}
 		v["sandbox"] = s
 	}
-	if len(blocked) > 0 || len(allow) > 0 {
+	if len(blocked) > 0 || len(allow) > 0 || len(dirs) > 0 {
 		perm := map[string]any{}
+		if len(dirs) > 0 {
+			perm["additionalDirectories"] = dirs
+		}
 		if len(blocked) > 0 {
 			perm["ask"] = ClaudeAskRules(blocked) // ask wins over allow
 		}
@@ -609,13 +686,37 @@ func WrapperLine(mode, id string, yolo bool, model, effort string) string {
 // ErrNotWrapped: shell agents run without the wrapper.
 var ErrNotWrapped = errors.New("shell agents do not use the wrapper")
 
+// ErrNeedsProvider: NextCode's own engine has no login, it runs on one of the hub's API providers.
+var ErrNeedsProvider = errors.New("NextCode's own engine runs on an API provider only")
+
 // Build prepares a launch of agent a.
 func Build(a Agent, o Options) (Plan, error) {
+	p, _, err := buildFull(a, o)
+	return p, err
+}
+
+// launchParts are the pieces of a launch that the wrapper script assembles in the shell.
+type launchParts struct {
+	command  string
+	args     []string // after the mode's arguments: live status, context, settings, provider
+	yoloArgs []string
+	yoloEnv  []string
+	yolo     bool
+	model    string
+	effort   string
+}
+
+// buildFull prepares a launch of agent a: the wrapper plan, and the parts a headless launch
+// (Headless) runs the CLI with instead of the wrapper.
+func buildFull(a Agent, o Options) (Plan, launchParts, error) {
 	if a.Kind == KindShell {
-		return Plan{Mode: ModeShell, LiveStatus: "off"}, nil
+		return Plan{Mode: ModeShell, LiveStatus: "off"}, launchParts{}, nil
 	}
 	if !ValidMode(o.Mode) && o.Mode != "" {
-		return Plan{}, fmt.Errorf("unknown launch mode: %q", o.Mode)
+		return Plan{}, launchParts{}, fmt.Errorf("unknown launch mode: %q", o.Mode)
+	}
+	if a.ProviderOnly() && o.Provider == nil {
+		return Plan{}, launchParts{}, ErrNeedsProvider
 	}
 	mode, id := ResolveMode(a, o.Mode, o.AgentSessionID)
 	command := o.Command
@@ -628,7 +729,7 @@ func Build(a Agent, o Options) (Plan, error) {
 	memoryDir := ""
 	if c := o.Context; c != nil {
 		if c.Remote && !a.WorksOnServers() {
-			return Plan{}, fmt.Errorf("%s cannot work on servers yet", a.Name)
+			return Plan{}, launchParts{}, fmt.Errorf("%s cannot work on servers yet", a.Name)
 		}
 		if a.TakesContext() {
 			cp := planContext(a, c)
@@ -669,7 +770,11 @@ func Build(a Agent, o Options) (Plan, error) {
 			permissionMode = "acceptEdits"
 		}
 	}
-	if (memoryDir != "" || noCoAuthor || len(blocked) > 0 || sandbox != nil || len(allow) > 0) && !claudeHooks {
+	var dirs []string
+	if a.CapBase() == "claude" {
+		dirs = claudeAddDirs(o.Context, a.TakesContext())
+	}
+	if (memoryDir != "" || noCoAuthor || len(blocked) > 0 || sandbox != nil || len(allow) > 0 || len(dirs) > 0) && !claudeHooks {
 		wrapperArgs = append(wrapperArgs, "--settings", "$NB_HOOKS")
 	}
 	model, effort := o.Model, o.Effort
@@ -703,8 +808,8 @@ func Build(a Agent, o Options) (Plan, error) {
 		"NB_HOOK_SH=" + HookScript,
 		"TERM_PROGRAM=nextboard",
 	}
-	if claudeHooks || memoryDir != "" || noCoAuthor || len(blocked) > 0 || sandbox != nil || len(allow) > 0 {
-		p.Env = append(p.Env, "NB_HOOKS="+claudeSettings(claudeHooks, memoryDir, noCoAuthor, blocked, allow, sandbox))
+	if claudeHooks || memoryDir != "" || noCoAuthor || len(blocked) > 0 || sandbox != nil || len(allow) > 0 || len(dirs) > 0 {
+		p.Env = append(p.Env, "NB_HOOKS="+claudeSettings(claudeHooks, memoryDir, noCoAuthor, blocked, allow, dirs, sandbox))
 	}
 	if o.HookURL != "" {
 		p.Env = append(p.Env, "NB_HOOK_URL="+o.HookURL)
@@ -722,7 +827,7 @@ func Build(a Agent, o Options) (Plan, error) {
 		n += len(machine.Quote(kv)) + 1
 	}
 	if n > MaxCommandLine/2 {
-		return Plan{}, fmt.Errorf("the launch command line is too long (%d bytes)", n)
+		return Plan{}, launchParts{}, fmt.Errorf("the launch command line is too long (%d bytes)", n)
 	}
 	// Only This PC gets these: the process env, never a command line.
 	if o.Provider != nil && a.CapBase() == "opencode" {
@@ -735,5 +840,85 @@ func Build(a Agent, o Options) (Plan, error) {
 	if o.Provider != nil {
 		p.Env = append(p.Env, providerEnv(a, o.Provider, model)...)
 	}
-	return p, nil
+	parts := launchParts{command: command, args: wrapperArgs, yoloArgs: a.YoloArgs, yoloEnv: a.YoloEnv,
+		yolo: o.Yolo && a.HasYolo(), model: model, effort: effort}
+	return p, parts, nil
+}
+
+// planNextCode is a clean NextCode launch on Claude Code or Codex (LaunchContext.NextCode); ok
+// false for NextCode's own agent, which has its own case and nothing of a CLI's to keep out.
+func planNextCode(a Agent, c *LaunchContext) (contextPlan, bool) {
+	var p contextPlan
+	switch a.CapBase() {
+	case "claude":
+		// no settings, hooks or plugins of the login's, no MCP but NextCode's (also none of the
+		// account's connectors), no skills or slash commands; NextCode's prompt instead of
+		// Claude Code's (--bare would do the same, but it reads no subscription login)
+		p.args = append(p.args, "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands")
+		p.env = append(p.env, NextCodeCleanEnv...)
+		if c.Prompt != "" {
+			p.args = append(p.args, "--system-prompt-file", c.PromptFile)
+		}
+		var servers []MCPServer
+		hub := c.MCPURL // NextCode's agent tool, and a server's tools there
+		if hub != "" {
+			// spawning sub-agents asks nothing (what they do asks); a call lasts as long as they work
+			p.args = append(p.args, "--allowedTools", "mcp__nextboard__agent")
+			p.env = append(p.env, "MCP_TOOL_TIMEOUT=3600000")
+		}
+		if c.Remote {
+			// on a server: the local file tools see an empty folder; the work goes through the
+			// hub's tools of that server
+			p.args = append(p.args, "--tools", "Read,Write,Edit,TodoWrite,AskUserQuestion,ExitPlanMode")
+			names := make([]string, len(RemoteToolNames))
+			for i, n := range RemoteToolNames {
+				names[i] = "mcp__nextboard__" + n
+			}
+			p.yolo = []string{"--allowedTools", strings.Join(names, ",")}
+		} else {
+			p.args = append(p.args, "--tools", NextCodeTools)
+		}
+		servers = c.MCP
+		if hub != "" || len(servers) > 0 {
+			p.args = append(p.args, "--mcp-config", "$NB_MCP")
+			p.env = append(p.env, "NB_MCP="+ClaudeMCPConfig(hub, servers))
+		}
+		return p, true
+	case "codex":
+		// its own home already (CODEX_HOME); no instructions files of the project read by
+		// itself, no MCP servers of its config: NextCode's only
+		p.args = append(p.args, "-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}")
+		if c.MCPURL != "" {
+			// the hub's: NextCode's agent tool (a call lasts as long as its sub-agents work)
+			p.args = append(p.args, "-c", "mcp_servers.nextboard.url="+tomlString(c.MCPURL),
+				"-c", `mcp_servers.nextboard.bearer_token_env_var="NB_TOKEN"`, "-c", "mcp_servers.nextboard.tool_timeout_sec=3600")
+			if !c.Remote {
+				p.args = append(p.args, "-c", `mcp_servers.nextboard.default_tools_approval_mode="approve"`)
+			}
+		}
+		if c.Prompt != "" {
+			instructions, _ := json.Marshal(c.Prompt) // a JSON string is a TOML string
+			p.args = append(p.args, "-c", "$NB_CODEX_CFG")
+			p.env = append(p.env, "NB_CODEX_CFG=developer_instructions="+string(instructions))
+		}
+		for i, kv := range codexMCPConfig(c.MCP) {
+			name := fmt.Sprintf("NB_CODEX_MCP_%d", i)
+			p.args = append(p.args, "-c", "$"+name)
+			p.env = append(p.env, name+"="+kv)
+		}
+		for _, d := range c.AddDirs {
+			p.args = append(p.args, "--add-dir", d)
+		}
+		if c.TrustDir != "" {
+			trusted, _ := json.Marshal(c.TrustDir)
+			p.args = append(p.args, "-c", "projects={"+string(trusted)+`={trust_level="trusted"}}`)
+		}
+		if sb := c.Sandbox; sb != nil {
+			roots, _ := json.Marshal(append([]string{}, sb.Write...))
+			p.args = append(p.args, "-c", fmt.Sprintf("sandbox_workspace_write.network_access=%t", sb.Network),
+				"-c", "sandbox_workspace_write.writable_roots="+string(roots))
+		}
+		return p, true
+	}
+	return p, false
 }

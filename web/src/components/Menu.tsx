@@ -9,6 +9,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
   type SyntheticEvent,
 } from 'react';
@@ -29,6 +30,8 @@ export interface MenuItem {
   checked?: boolean;
   /** A value on the right of the row ("1920 × 1080"). */
   meta?: string;
+  /** Something small right after the label (a project's badge). */
+  after?: ReactNode;
   /** Selecting it leaves the menu open: the menu's owner decides what comes next. */
   keepOpen?: boolean;
   /** Levels in from the left, for a tree. Needs a list class that sets the padding. */
@@ -60,6 +63,8 @@ export interface MenuChoice {
 export interface MenuHeading {
   type: 'heading';
   label: string;
+  /** Shown instead of the label (which stays its accessible name). */
+  node?: ReactNode;
 }
 
 /** − value + row that stays open while stepping (e.g. text size). */
@@ -89,6 +94,8 @@ interface MenuProps {
   triggerLabel?: string;
   /** Extra class names for the trigger button itself. */
   triggerClassName?: string;
+  /** Draw the trigger yourself (an avatar); its accessible name stays `label`. */
+  trigger?: ReactNode;
 }
 
 const stop = (e: SyntheticEvent) => e.stopPropagation();
@@ -172,8 +179,8 @@ function MenuList({ label, items, style, listRef, onClose, className }: MenuList
         if (!isEntryItem(it)) {
           if (it.type === 'heading')
             return (
-              <div key={`h-${i}`} className="menu-heading" role="presentation">
-                {it.label}
+              <div key={`h-${i}`} className="menu-heading" role="presentation" aria-label={it.node ? it.label : undefined}>
+                {it.node ?? it.label}
               </div>
             );
           if (it.type === 'choice')
@@ -256,7 +263,7 @@ function MenuList({ label, items, style, listRef, onClose, className }: MenuList
             aria-checked={it.checked}
             aria-expanded={it.expanded}
             tabIndex={-1}
-            className={`menu-item ${it.danger ? 'danger' : ''}`}
+            className={`menu-item ${it.danger ? 'danger' : ''} ${it.after ? 'has-after' : ''}`}
             style={it.indent ? ({ '--menu-indent': it.indent } as CSSProperties) : undefined}
             disabled={it.disabled}
             title={it.title}
@@ -267,6 +274,7 @@ function MenuList({ label, items, style, listRef, onClose, className }: MenuList
           >
             {it.icon ? <Icon name={it.icon} /> : it.checked !== undefined ? <span className="menu-icon-gap" /> : null}
             <span className="menu-label">{it.label}</span>
+            {it.after && <span className="menu-after">{it.after}</span>}
             {it.meta && <span className="menu-meta tabular">{it.meta}</span>}
             {it.checked && <Icon name="check" className="menu-check" />}
             {it.shortcut && <kbd className="menu-kbd">{it.shortcut}</kbd>}
@@ -311,7 +319,7 @@ export function useDismiss(open: boolean, listRef: RefObject<HTMLDivElement | nu
   }, [open, listRef, ignore]);
 }
 
-export function Menu({ label, icon = 'more', items, className, triggerLabel, triggerClassName }: MenuProps) {
+export function Menu({ label, icon = 'more', items, className, triggerLabel, triggerClassName, trigger }: MenuProps) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -346,31 +354,56 @@ export function Menu({ label, icon = 'more', items, className, triggerLabel, tri
 
   return (
     <div className={`menu ${className ?? ''}`}>
-      <Button
-        ref={triggerRef}
-        variant="ghost"
-        size="sm"
-        iconOnly={!triggerLabel}
-        icon={icon}
-        className={triggerClassName}
-        aria-label={triggerLabel ? undefined : label}
-        title={label}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={(e) => {
-          e.stopPropagation();
-          if (open) close(false);
-          else setOpen(true);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowDown' && !open) {
-            e.preventDefault();
-            setOpen(true);
-          }
-        }}
-      >
-        {triggerLabel}
-      </Button>
+      {trigger ? (
+        <button
+          ref={triggerRef}
+          type="button"
+          className={`menu-trigger ${triggerClassName ?? ''}`}
+          aria-label={label}
+          title={label}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (open) close(false);
+            else setOpen(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' && !open) {
+              e.preventDefault();
+              setOpen(true);
+            }
+          }}
+        >
+          {trigger}
+        </button>
+      ) : (
+        <Button
+          ref={triggerRef}
+          variant="ghost"
+          size="sm"
+          iconOnly={!triggerLabel}
+          icon={icon}
+          className={triggerClassName}
+          aria-label={triggerLabel ? undefined : label}
+          title={label}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (open) close(false);
+            else setOpen(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' && !open) {
+              e.preventDefault();
+              setOpen(true);
+            }
+          }}
+        >
+          {triggerLabel}
+        </Button>
+      )}
       {open && (
         <MenuList
           label={label}
@@ -393,11 +426,16 @@ interface ContextMenuProps {
   onClose: () => void;
   /** Hangs from y and scrolls, for rows that open and close: it never rises over its button. */
   anchored?: boolean;
+  /**
+   * A sheet instead: over the page with the same margin on every side and a backdrop under it,
+   * for a long list on a tablet, where one hanging from its button runs off the screen.
+   */
+  sheet?: boolean;
   className?: string;
 }
 
 /** Menu at the pointer (right-click). Focus moves into it; Esc / outside click closes. */
-export function ContextMenu({ x, y, label, items, onClose, anchored, className }: ContextMenuProps) {
+export function ContextMenu({ x, y, label, items, onClose, anchored, sheet, className }: ContextMenuProps) {
   const listRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight?: number } | null>(null);
   const prevFocus = useRef(document.activeElement as HTMLElement | null);
@@ -408,8 +446,9 @@ export function ContextMenu({ x, y, label, items, onClose, anchored, className }
     const h = el?.offsetHeight ?? 0;
     const gap = 8;
     const left = Math.max(gap, Math.min(x, window.innerWidth - w - gap));
-    setPos(anchored ? { left, top: y, maxHeight: window.innerHeight - y - gap } : { left, top: Math.max(gap, Math.min(y, window.innerHeight - h - gap)) });
-  }, [x, y, anchored]);
+    if (sheet) setPos({ left: 0, top: 0 }); // placed by its class
+    else setPos(anchored ? { left, top: y, maxHeight: window.innerHeight - y - gap } : { left, top: Math.max(gap, Math.min(y, window.innerHeight - h - gap)) });
+  }, [x, y, anchored, sheet]);
 
   const placed = pos !== null;
   useEffect(() => {
@@ -425,6 +464,13 @@ export function ContextMenu({ x, y, label, items, onClose, anchored, className }
   };
   useDismiss(true, listRef, () => onClose());
 
+  if (sheet)
+    return (
+      <>
+        <div className="menu-sheet-backdrop" aria-hidden="true" />
+        <MenuList label={label} items={items} listRef={listRef} onClose={close} className={`menu-sheet ${className ?? ''}`} style={pos ? {} : { visibility: 'hidden' }} />
+      </>
+    );
   return (
     <MenuList
       label={label}

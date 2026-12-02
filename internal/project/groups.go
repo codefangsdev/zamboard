@@ -47,6 +47,10 @@ type Patch struct {
 	Opened bool
 	// GroupID "" takes the project out of its group.
 	GroupID *string
+	// BadgeID "" takes the badge off.
+	BadgeID *string
+	// Tagline "" goes back to the cover's own.
+	Tagline *string
 	Tags    *[]string
 	Sandbox *string
 	// PartAccess is what agents may do in the parts on other machines: "" read, "full" all.
@@ -164,11 +168,16 @@ func CleanTags(in []string) ([]string, error) {
 
 // Patch changes a project in one save, and nothing when any part is refused.
 func (s *Store) Patch(id string, in Patch) (Project, error) {
-	var name string
+	var name, tagline string
 	var tags []string
 	var err error
 	if in.Name != nil {
 		if name, err = CleanName(*in.Name); err != nil {
+			return Project{}, err
+		}
+	}
+	if in.Tagline != nil {
+		if tagline, err = CleanTagline(*in.Tagline); err != nil {
 			return Project{}, err
 		}
 	}
@@ -192,14 +201,23 @@ func (s *Store) Patch(id string, in Patch) (Project, error) {
 	if in.GroupID != nil && *in.GroupID != "" && s.groupLocked(*in.GroupID) == nil {
 		return Project{}, ErrGroupNotFound
 	}
+	if in.BadgeID != nil && *in.BadgeID != "" && s.badgeLocked(*in.BadgeID) == nil {
+		return Project{}, ErrBadgeNotFound
+	}
 	if in.Name != nil {
 		p.Name = name
+	}
+	if in.Tagline != nil {
+		p.Tagline = tagline
 	}
 	if in.Opened {
 		p.LastOpenedAt = time.Now().UTC()
 	}
 	if in.GroupID != nil {
 		p.GroupID = *in.GroupID
+	}
+	if in.BadgeID != nil {
+		p.BadgeID = *in.BadgeID
 	}
 	if in.Tags != nil {
 		p.Tags = tags

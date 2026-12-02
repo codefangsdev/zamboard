@@ -17,6 +17,7 @@ import (
 	"github.com/azamrizki/nextboard/internal/jobs"
 	"github.com/azamrizki/nextboard/internal/project"
 	"github.com/azamrizki/nextboard/internal/session"
+	"github.com/azamrizki/nextboard/internal/settings"
 )
 
 // execute runs steps in order; a failing step is recorded and later
@@ -52,6 +53,16 @@ func (s *Service) runStep(c *execCtx, st Step) error {
 		mode := st.Mode
 		if mode == "" {
 			mode = "verbatim"
+		}
+		// the lead runs a mission here: its sends to the team are tasks the hub sends when they
+		// are ready; the rest is a plain order, outside the mission
+		if c.missionID != "" {
+			if st.Targets = s.missionSend(c, st); len(st.Targets) == 0 {
+				return nil
+			}
+			mid := c.missionID
+			c.missionID = ""
+			defer func() { c.missionID = mid }()
 		}
 		if st.Task != nil {
 			o := s.sendOrder(c, st.Targets, st.Text, sourceTask, 0)
@@ -244,6 +255,8 @@ func (s *Service) runStep(c *execCtx, st Step) error {
 			return err
 		}
 		s.note(c, fmt.Sprintf("Deployed the layout: %d console(s).", len(res.Sessions)))
+	case "diagram":
+		return s.diagramStep(c, st)
 	case "reply":
 		s.say(c, ThreadMessage{Kind: "reply", Text: st.Text})
 	}
@@ -289,7 +302,7 @@ func (s *Service) handlesOf(sids []string) string {
 func (s *Service) sendOrder(c *execCtx, targets []string, text, source string, depth int) Order {
 	now := s.Now()
 	o := Order{ID: auth.RandomID("o_"), ThreadID: c.threadID, ProjectID: c.projectID, CommandID: c.commandID,
-		Text: text, Source: source, CreatedAt: now.UTC()}
+		Text: text, Source: source, CreatedAt: now.UTC(), MissionID: c.missionID, ChatID: s.chatOf(c)}
 	var plan []PlanNote
 	for _, sid := range uniq(targets) {
 		in, _ := s.hub.SessionInfo(sid)
@@ -413,7 +426,7 @@ func (s *Service) ResendOrder(id string) (Order, error) {
 	if !ok {
 		return Order{}, ErrNothingToResend
 	}
-	c := &execCtx{threadID: o.ThreadID, projectID: o.ProjectID, commandID: o.CommandID}
+	c := &execCtx{threadID: o.ThreadID, projectID: o.ProjectID, commandID: o.CommandID, chatID: o.ChatID}
 	var sent, delivered []string
 	for _, t := range claimed {
 		d, err := s.hub.Deliver(t.SessionID, delivery.Request{Text: o.Text, Source: o.Source, OrderID: o.ID, ForwardDepth: t.Depth})
@@ -588,9 +601,13 @@ func (sc *scope) perBoard(agents []session.Info) string {
 // summarise asks the runner for a short summary (≤ 30 s); the raw
 // excerpts are the fallback.
 func (s *Service) summarise(c *execCtx, raw string) {
-	tid := c.threadID
+	tid, chat := c.threadID, s.chatOf(c) // it lands in the chat it was asked in (§4.1)
+	ask := "Summarise these agent reports for the user in at most 5 short sentences"
+	if l := settings.LeadLanguages[s.hub.Settings().Lead.Language]; l != "" {
+		ask += ", in " + l // the language the owner chose for the lead
+	}
 	req, err := s.leadRequest(jobs.RunnerRequest{Purpose: "thread-summary", ProjectID: c.projectID,
-		Prompt: "Summarise these agent reports for the user in at most 5 short sentences:\n\n" + raw,
+		Prompt: ask + ":\n\n" + raw,
 		OnFinish: func(j jobs.Job) {
 			text := raw
 			if j.State == jobs.StateDone {
@@ -601,7 +618,7 @@ func (s *Service) summarise(c *execCtx, raw string) {
 					text = r.Text
 				}
 			}
-			s.Threads.Add(ThreadMessage{ThreadID: tid, Role: "hub", Kind: "reply", Text: text})
+			s.Threads.Add(ThreadMessage{ThreadID: tid, ChatID: chat, Role: "hub", Kind: "reply", Text: text})
 		}})
 	if err == nil {
 		_, err = s.hub.SubmitRunner(req)

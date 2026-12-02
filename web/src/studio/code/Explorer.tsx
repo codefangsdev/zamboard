@@ -5,12 +5,14 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type KeyboardEvent } from 'react';
 import { clipboardFiles } from '../../board/files';
+import { dragHasFiles, droppedFiles } from '../../lib/fileDrop';
 import { Button } from '../../components/Button';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { Icon } from '../../components/Icon';
 import { ContextMenu, type MenuEntry } from '../../components/Menu';
 import { toast } from '../../components/Toast';
 import { useMachines } from '../../store';
+import { downloadMachineFile, MAX_DOWNLOAD } from '../../lib/download';
 import { fileClip, type FileClip } from './fileClip';
 import { iconSrc, useIconTheme } from './iconTheme';
 import { isPartRoot } from './partGroups';
@@ -30,18 +32,62 @@ tone('var(--c-primary-300)', ['md', 'markdown', 'mdx', 'txt', 'rst']);
 
 export const fileColor = (name: string) => EXT_TONE[extOf(name)];
 
-/** A file's or folder's icon: from the icon theme when one is chosen. */
+/** The badge a file type gets when no icon theme is chosen (the islands design): two letters on its tone. */
+const BADGE: Record<string, string> = {};
+const badge = (text: string, exts: string[]) => exts.forEach((e) => (BADGE[e] = text));
+badge('TS', ['ts', 'mts', 'cts']);
+badge('TX', ['tsx']);
+badge('JS', ['js', 'mjs', 'cjs']);
+badge('JX', ['jsx']);
+badge('{}', ['json', 'jsonc', 'json5']);
+badge('MD', ['md', 'markdown', 'mdx']);
+badge('CS', ['css', 'scss', 'less']);
+badge('<>', ['html', 'htm', 'xml', 'svg']);
+badge('GO', ['go']);
+badge('PY', ['py']);
+badge('RS', ['rs']);
+badge('PH', ['php']);
+badge('RB', ['rb']);
+badge('VU', ['vue']);
+badge('SV', ['svelte']);
+badge('JV', ['java']);
+badge('KT', ['kt', 'kts']);
+badge('C', ['c', 'h']);
+badge('C+', ['cc', 'cpp', 'hpp']);
+badge('SW', ['swift']);
+badge('DT', ['dart']);
+badge('YM', ['yaml', 'yml']);
+badge('TM', ['toml']);
+badge('SH', ['sh', 'bash', 'zsh']);
+badge('SQ', ['sql']);
+badge('LK', ['lock']);
+badge('EN', ['env']);
+badge('TX', ['txt']);
+const badgeOf = (name: string) => BADGE[extOf(name)] ?? (name.startsWith('.env') ? 'EN' : '');
+
+/** A file's or folder's icon: from the icon theme when one is chosen, else a type badge or a plain icon. */
 export function FileIcon({ name, dir, open }: { name: string; dir?: boolean; open?: boolean }) {
   useIconTheme();
   const src = iconSrc(name, !!dir, !!open);
   if (src) return <img className="wb-icon wb-icon-img" src={src} alt="" draggable={false} />;
-  return <Icon name={dir ? (open ? 'folderOpen' : 'folder') : 'file'} className="wb-icon" style={dir ? undefined : { color: fileColor(name) }} />;
+  if (dir) return <Icon name={open ? 'folderOpen' : 'folder'} className="wb-icon wb-icon-dir" />;
+  const text = badgeOf(name);
+  const color = fileColor(name);
+  if (text) {
+    return (
+      <span className="wb-icon wb-fbadge" style={{ '--fb': color ?? 'var(--c-grey)' } as CSSProperties} aria-hidden="true">
+        {text}
+      </span>
+    );
+  }
+  return <Icon name="file" className="wb-icon" style={{ color }} />;
 }
 
 interface Props {
   ws: Workspace;
-  onAddFile: (path: string) => void;
-  onAddFolder: (dir: string) => void;
+  /** Absent: no board to add to (the Code view, DESIGN.md §3.19). */
+  onAddFile?: (path: string) => void;
+  onAddFolder?: (dir: string) => void;
   onTerminal: (dir: string) => void;
   onAsk: (path: string) => void;
 }
@@ -255,6 +301,16 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
         { label: 'Open to the Side', icon: 'layout', onSelect: () => ws.open(path, { pin: true, side: true }) },
         { label: 'Compare with HEAD', icon: 'branch', disabled: !ws.partOf(path)?.gitMark(path), onSelect: () => ws.openDiff(path, 'head') },
         { label: 'Local History', icon: 'history', onSelect: () => ws.openView({ kind: 'history', path }) },
+        {
+          label: 'Download',
+          icon: 'download',
+          disabled: e.size > MAX_DOWNLOAD,
+          title: e.size > MAX_DOWNLOAD ? 'Larger than 20 MB: copy it with a terminal instead' : 'Save this file on this device',
+          onSelect: () => {
+            const { machineId, abs } = splitKey(path);
+            downloadMachineFile(machineId, abs);
+          },
+        },
         'sep',
       );
     }
@@ -279,8 +335,10 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
         { label: 'Copy Path', icon: 'link', onSelect: () => void navigator.clipboard?.writeText(splitKey(path).abs).then(() => toast.success('Path copied.')) },
         { label: 'Copy Relative Path', icon: 'link', onSelect: () => void navigator.clipboard?.writeText(ws.relLabel(path)).then(() => toast.success('Path copied.')) },
         { label: 'Ask an Agent About This', icon: 'sparkle', onSelect: () => onAsk(path) },
-        e.dir ? { label: 'Add Folder to Board', icon: 'plus', onSelect: () => onAddFolder(path) } : { label: 'Add to Board', icon: 'plus', disabled: e.binary, onSelect: () => onAddFile(path) },
       );
+      if (e.dir ? onAddFolder : onAddFile) {
+        list.push(e.dir ? { label: 'Add Folder to Board', icon: 'plus', onSelect: () => onAddFolder?.(path) } : { label: 'Add to Board', icon: 'plus', disabled: e.binary, onSelect: () => onAddFile?.(path) });
+      }
       if (!e.dir) list.push({ label: 'Duplicate', icon: 'duplicate', disabled: e.binary, onSelect: () => void ws.duplicate(path).catch((err) => toast.error(String(err))) });
       if (!own) {
         list.push(
@@ -367,6 +425,17 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
     e.preventDefault();
     e.stopPropagation();
     setDropOn(null);
+    // files from the computer are saved in that folder, as pasted ones are
+    if (dragHasFiles(e.dataTransfer)) {
+      const files = droppedFiles(e.dataTransfer);
+      if (!files.length) return;
+      if (isRootKey(dir)) {
+        toast.info(ROOT_FIRST);
+        return;
+      }
+      void ws.pasteFiles(dir, files).catch((err) => toast.error(err instanceof Error ? err.message : String(err)));
+      return;
+    }
     const from = asFileKey(e.dataTransfer.getData('application/x-nextboard-path'));
     if (!from || isRootKey(from) || isPartRoot(ws.paths, from) || parentKey(from) === dir || keyUnder(dir, from)) return;
     if (isRootKey(dir)) {
@@ -381,8 +450,8 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
   return (
     <div className="wb-view">
       <header className="wb-view-head">
-        <h2 className="truncate" title={multi ? 'Every part of the project, each a folder' : splitKey(ws.rootKey).abs}>
-          {ws.name}
+        <h2 className="truncate" title={`${ws.name}${partHere ? ` · ${partHere.name}` : ''}: ${multi ? 'every part of the project, each a folder' : splitKey(ws.rootKey).abs}`}>
+          Project
           {partHere ? ` · ${partHere.name}` : ''}
         </h2>
         <Button size="sm" variant="ghost" iconOnly icon="file" aria-label="New file" title={atRoot ? ROOT_FIRST : 'New file'} disabled={atRoot} onClick={() => ws.startInput('file', targetDir())} />
@@ -417,6 +486,7 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
         }}
         onDragOver={(e) => {
           e.preventDefault();
+          e.stopPropagation(); // files dragged over the tree are the tree's, not the board's
           // nothing lands at a Root card's root
           if (!multi) setDropOn(ws.rootKey);
         }}
@@ -463,7 +533,7 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
               aria-level={r.depth + 1}
               aria-expanded={e.dir ? open : undefined}
               aria-selected={selected}
-              className={`wb-row ${selected ? 'is-selected' : ''} ${dim ? 'is-dim' : ''} ${cut ? 'is-cut' : ''} ${mark ? `git-${mark.tone}` : ''} ${dirTone ? `git-${dirTone}` : ''} ${dropOn === r.path ? 'is-drop' : ''}`}
+              className={`wb-row ${top ? 'is-part' : ''} ${selected ? 'is-selected' : ''} ${dim ? 'is-dim' : ''} ${cut ? 'is-cut' : ''} ${mark ? `git-${mark.tone}` : ''} ${dirTone ? `git-${dirTone}` : ''} ${dropOn === r.path ? 'is-drop' : ''}`}
               style={style}
               title={top ? `${top.name}: ${top.root} on ${machineName(top.machineId)}` : ws.label(r.path)}
               draggable={!top}
@@ -491,10 +561,22 @@ export function Explorer({ ws, onAddFile, onAddFolder, onTerminal, onAsk }: Prop
               {e.dir ? <Icon name={open ? 'chevronDown' : 'chevronRight'} className="wb-chev" /> : <span className="wb-chev" aria-hidden="true" />}
               <FileIcon name={e.name} dir={e.dir} open={open} />
               <span className="wb-row-name truncate">{e.name}</span>
-              {remote && <span className="wb-part-machine truncate">{machineName(top.machineId)}</span>}
-              {review && <span className="wb-rv-mark" title={`Changed by ${review.join(', ')}. Check it in Review.`} aria-label={`Changed by ${review.join(', ')}`} />}
-              {mark && <span className="wb-row-mark">{mark.letter}</span>}
-              {dirTone && <span className="wb-row-dot" aria-hidden="true" />}
+              {top ? (
+                // a part's row: its machine and its git state in two fixed columns, so the rows line up
+                <span className="wb-part-end">
+                  <span className="wb-part-machine">
+                    <Icon name={remote ? 'server' : 'monitor'} />
+                    <span className="truncate">{machineName(top.machineId)}</span>
+                  </span>
+                  <span className={`wb-part-dot ${dirTone ? '' : 'is-none'}`} aria-hidden="true" />
+                </span>
+              ) : (
+                <>
+                  {review && <span className="wb-rv-mark" title={`Changed by ${review.join(', ')}. Check it in Review.`} aria-label={`Changed by ${review.join(', ')}`} />}
+                  {mark && <span className="wb-row-mark">{mark.letter}</span>}
+                  {dirTone && <span className="wb-row-dot" aria-hidden="true" />}
+                </>
+              )}
             </div>
           );
         })}

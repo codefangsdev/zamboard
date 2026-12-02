@@ -166,10 +166,10 @@
 
 /* needs you: a warning ring around the whole console, visible when zoomed out */
 .nb-node.needs-you {
-  box-shadow: var(--ring-needs-you), var(--e-3);
+  box-shadow: var(--ring-needs-you), var(--tile-shadow);
 }
 .nb-node.needs-you.selected {
-  box-shadow: var(--ring-needs-you-selected), var(--e-3);
+  box-shadow: var(--ring-needs-you-selected), var(--tile-shadow);
 }
 
 /* bar under the header: agent exited / resume offer */
@@ -704,6 +704,15 @@
 .text-size-seg {
   flex-wrap: wrap;
 }
+/* Settings › NextCode */
+.settings-intro {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.nextcode-modes {
+  flex-wrap: wrap;
+}
 /* Settings › Install app */
 .app-steps {
   display: flex;
@@ -878,6 +887,19 @@ textarea.control.textarea-sm {
   height: var(--size-icon);
   color: var(--text-3);
 }
+/* one agent's profiles on a machine (NextCode's apart from Claude Code's) */
+.profile-agent-group + .profile-agent-group {
+  margin-top: var(--s-2);
+}
+.profile-agent {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin: var(--s-2) 0 var(--s-1);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--text-3);
+}
 .profile-row {
   display: flex;
   align-items: center;
@@ -904,6 +926,47 @@ textarea.control.textarea-sm {
   display: flex;
   gap: var(--s-1);
   flex: 0 0 auto;
+}
+
+/* NextCode's accounts (settings/NextCodePane.tsx): what it runs on, in its menu's order */
+.nc-accounts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.nc-account {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-2) 0;
+  border-top: var(--hairline) solid var(--glass-border);
+  color: var(--text-2);
+}
+.nc-account > svg {
+  flex: 0 0 auto;
+  width: var(--size-icon);
+  height: var(--size-icon);
+  color: var(--text-3);
+}
+.nc-account-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+.nc-account-name {
+  color: var(--text-1);
+  font-weight: var(--fw-semibold);
+  overflow-wrap: anywhere;
+}
+.nc-account-detail {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.nc-account-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--s-1);
 }
 
 /* signing in to a profile (settings/ProfileSignIn.tsx) */
@@ -1095,7 +1158,8 @@ textarea.control.textarea-sm {
     width: 100%;
     justify-content: flex-end;
   }
-  .profile-row {
+  .profile-row,
+  .nc-account {
     flex-wrap: wrap;
   }
   .profile-actions {
@@ -1321,4 +1385,23 @@ textarea.control.textarea-sm {
 .provider-badge svg {
   width: 12px;
   height: 12px;
+}
+
+/* islands: a console's state reads as a word in a soft pill, not a shouted label */
+.nb-node-header .agent-pill {
+  height: 20px;
+  padding: 0 var(--s-2);
+  letter-spacing: 0;
+  text-transform: none;
+  font-size: 11px;
+}
+
+
+/* NextCode's skill and memory editors (settings/NextCodeKit.tsx) */
+.nc-kit-text {
+  width: 100%;
+  min-height: 12rem;
+  resize: vertical;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
 }

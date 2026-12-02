@@ -5,7 +5,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { api, errorMessage } from '../api';
 import { AgentCaps, AgentSwatch } from '../agents/AgentPicker';
-import { byPriority, refreshAgents, SOURCE_LABEL, useAgentCatalog, useMachinesAgents } from '../agents/catalog';
+import { agentTagline, byPriority, isChatAgent, refreshAgents, SOURCE_LABEL, useAgentCatalog, useMachinesAgents } from '../agents/catalog';
 import { patchSettings, useEffectiveSettings } from '../agents/settings';
 import { YoloConfirm } from '../agents/YoloConfirm';
 import { Button } from '../components/Button';
@@ -15,6 +15,7 @@ import { Icon } from '../components/Icon';
 import { SettingRow, SwitchRow } from '../components/Switch';
 import { toast } from '../components/Toast';
 import type { Agent, Machine } from '../lib/types';
+import { engineLabel } from '../nextcode/engines';
 import { machineReady } from '../board/sessionStatus';
 import { useMachines } from '../store';
 import { AgentDetailsDialog } from './AgentDetailsDialog';
@@ -117,6 +118,12 @@ export function AgentsPane() {
             ]}
           />
         </SettingRow>
+        <SwitchRow
+          title="Tell an agent what changed when its chat resumes"
+          hint="A chat resumed from Chats or a new console gets one message first: the new commits in its part since its last message, and the project memory added since. Nothing is sent when nothing changed. The Resume dialog can turn it off for one chat."
+          checked={ag.resumeTellChanges ?? true}
+          onChange={(v) => void save({ agents: { resumeTellChanges: v } }, 'telling resumed chats what changed').catch(() => undefined)}
+        />
         <SwitchRow
           title="Start agents when they are needed"
           hint="After a hub restart, agents wait asleep until you open their board, type into them or the lead sends them work, instead of all starting at once. Each agent takes 120–250 MB while it runs. Applies with Resume."
@@ -360,7 +367,13 @@ function AgentRow({ agent, machines, perMachine, off, children }: AgentRowProps)
           <span className="agent-row-name">{agent.name}</span>
           <span className="cap-chip">{SOURCE_LABEL[agent.source] ?? agent.source}</span>
           {off && <span className="cap-chip">Turned off</span>}
-          {agent.base && <span className="cap-chip">Like {agent.base === 'claude' ? 'Claude Code' : 'Codex'}</span>}
+          {isChatAgent(agent) ? (
+            <span className="cap-chip" title={agentTagline(agent)}>
+              Chat · {engineLabel(agent.engine)} engine
+            </span>
+          ) : (
+            agent.base && <span className="cap-chip">Like {agent.base === 'claude' ? 'Claude Code' : 'Codex'}</span>
+          )}
         </div>
         <span className="agent-row-cmd mono truncate" title={[agent.command, ...(agent.args ?? [])].join(' ')}>
           {[agent.command, ...(agent.args ?? [])].join(' ')}

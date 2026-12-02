@@ -4,12 +4,13 @@
 // useConsoleActions() holds the agent actions and their dialogs so the header menu and
 // the exit bar share them.
 
+import { picksOwnAccount } from '../nextcode/engines';
 import { useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { api, errorMessage, isCode } from '../api';
-import { launchAgent, restartConsole, resumeMode } from '../agents/actions';
+import { launchAgent, NEXTCODE_SWITCH, restartConsole, resumeMode } from '../agents/actions';
 import { modelSummary } from '../agents/models';
 import { SwitchAgentDialog } from '../agents/AgentPicker';
-import { canContinue, canPickInCli, canResumeExact, hasTranscript, hasYolo, useAgent } from '../agents/catalog';
+import { agentById, canContinue, canPickInCli, canResumeExact, hasTranscript, hasYolo, isChatAgent, useAgent } from '../agents/catalog';
 import { OutputViewer } from '../agents/OutputViewer';
 import { ResumePicker } from '../agents/ResumePicker';
 import { agentPill, handleOf, handleProblem, hasOutput, isAgentConsole, profileChip, type Pill } from '../agents/state';
@@ -30,6 +31,8 @@ import { ProviderBadge } from '../providers/ProviderBadge';
 import { placeOfSession, rectOf } from './controller';
 import { DisplayButton } from './DisplayButton';
 import { FocusButton } from './FocusButton';
+import { CopyText } from './KeyBar';
+import { liveConsole } from './consoleKeys';
 import { placeNear } from './layout';
 import { machineStatus } from './sessionStatus';
 import { useBoardEnv } from './ui';
@@ -37,7 +40,7 @@ import { QueueBadge } from '../orch/DeliveryQueue';
 import { isAgentSession, orchError, pauseSessions, resumeSessions } from '../orch/actions';
 import { orchApi } from '../orch/api';
 import { orchStore, useOrch } from '../orch/store';
-import { groupOf, frameOps } from './groups';
+import { groupOf, removeFromGroupOps } from './groups';
 import { readGroup } from './kinds';
 
 /** Remote badge tint follows the machine's connection state. */
@@ -60,7 +63,8 @@ type Dialog =
   | { t: 'yoloOff' }
   | { t: 'switch'; agent?: string }
   | { t: 'picker' }
-  | { t: 'output' };
+  | { t: 'output' }
+  | { t: 'copy' };
 
 const who = (s: Session) => (s.handle ? `@${s.handle}` : `“${s.name}”`);
 
@@ -237,6 +241,8 @@ export function useConsoleActions(nodeId: string, session: Session, machine: Mac
               if (!ok) throw new Error('The console did not restart.');
             }}
             onSwitch={async (agentId, account, { brief, note, fresh, ...opts }) => {
+              // the dialog offers none, but the hub would refuse it (409 nextcode_switch)
+              if (isChatAgent(agentById(agentId)) !== isChatAgent(agent)) throw new Error(NEXTCODE_SWITCH);
               try {
                 const { profileId, providerId } = splitAccount(account);
                 orchStore.upsertHandoff(
@@ -252,6 +258,8 @@ export function useConsoleActions(nodeId: string, session: Session, machine: Mac
         return <ResumePicker session={session} agent={agent} onClose={close} onResumeHere={resumeHere} onResumeNew={resumeNew} />;
       case 'output':
         return <OutputViewer sessionId={session.id} onClose={close} />;
+      case 'copy':
+        return <CopyText sessionId={session.id} name={handleOf(session)} onClose={close} />;
     }
   })();
 
@@ -291,6 +299,8 @@ interface NodeHeaderProps {
   /** Per-console text size override (null = global) and the effective scale. */
   textOverride: number | null;
   textScale: number;
+  /** Before the agent's pill: a NextCode card's sub-agents at work. */
+  extra?: ReactNode;
 }
 
 /**
@@ -319,7 +329,136 @@ function PartLabel({ session }: { session: Session }) {
   );
 }
 
-export function NodeHeader({ nodeId, session, machine, socket, actions, textOverride, textScale }: NodeHeaderProps) {
+export interface ConsoleMenuOpts {
+  startRename: (what: 'handle' | 'name') => void;
+  /** Forward results to another console or group: on the board a click on it, in the Code view a list. */
+  forward: MenuEntry[];
+  /** The tile's text size (the board's; none in a tab). */
+  text?: MenuEntry;
+}
+
+/**
+ * A console's menu: the same on its board tile and in the Code view (Code view = Board view,
+ * DESIGN.md §3.19). The dialogs it opens are actions.dialogs, which the caller renders.
+ */
+export function useConsoleMenu(nodeId: string, session: Session, actions: ReturnType<typeof useConsoleActions>, opts: ConsoleMenuOpts): MenuEntry[] {
+  const { ctl, ui } = useBoardEnv();
+  const { agent, setDialog } = actions;
+  const switching = useOrch((st) => Object.values(st.handoffs).find((h) => h.inPlace && h.sourceSessionId === session.id && !HANDOFF_OVER.includes(h.state)));
+  const backToRun = session.pastRuns?.find((r) => r.agent !== session.agent && r.agentSessionId);
+  const backToAgent = useAgent(backToRun?.agent);
+  // a terminal console never goes back to NextCode, nor a NextCode console to a terminal agent
+  const backTo = backToRun && isChatAgent(backToAgent) === isChatAgent(agent) ? backToRun : undefined;
+  const exited = session.status === 'exited';
+  const agentConsole = isAgentConsole(session) && session.agentState !== undefined;
+  const yoloable = hasYolo(agent);
+  const atShell = session.agentState === 'shell';
+  // a NextCode console has a chat, no terminal (docs/API-agents.md §30): no terminal text, picker,
+  // pause, sleep, text size or kill; its CLI rests by itself when idle
+  const chat = isChatAgent(agent);
+  const items: MenuEntry[] = [
+    { label: session.handle ? 'Rename handle' : 'Rename', icon: 'pencil', onSelect: () => opts.startRename('handle') },
+  ];
+  if (session.handle) items.push({ label: 'Rename title', icon: 'type', onSelect: () => opts.startRename('name') });
+  if (hasOutput(session) || session.reply) items.push({ label: 'See output', icon: 'fileText', onSelect: () => setDialog({ t: 'output' }) });
+  // a finger cannot select in the terminal itself (tablets, phones): its text in a sheet instead
+  if (liveConsole(session.id) && !chat) items.push({ label: 'Copy text…', icon: 'copy', onSelect: () => setDialog({ t: 'copy' }) });
+  if (agentConsole) {
+    items.push('sep', { type: 'heading', label: agent?.name ?? 'Agent' });
+    items.push({ label: atShell ? 'Start agent' : 'Restart agent', icon: 'restart', disabled: exited, onSelect: actions.restartAgent });
+    if (canResumeExact(agent) || canContinue(agent))
+      items.push({
+        label: canResumeExact(agent) && session.agentSessionId ? 'Resume this conversation' : 'Continue last conversation',
+        icon: 'resume',
+        disabled: exited,
+        onSelect: actions.resume,
+      });
+    if ((hasTranscript(agent) || canPickInCli(agent)) && !chat) items.push({ label: 'Pick conversation…', icon: 'history', disabled: exited, onSelect: actions.pick });
+    // NextCode has permission modes instead; one started with the hub's Yolo default can still leave it
+    if (yoloable || (session.yolo && isChatAgent(agent)))
+      items.push(
+        session.yolo
+          ? { label: 'Turn off Yolo…', icon: 'shield', disabled: exited, onSelect: () => setDialog({ t: 'yoloOff' }) }
+          : { label: 'Run with Yolo…', icon: 'bolt', disabled: exited, onSelect: () => setDialog({ t: 'yoloOn' }) },
+      );
+  }
+  if (!agentConsole && (session.resumeArgs?.length ?? 0) > 0)
+    items.push({ label: 'Restart and resume', icon: 'play', disabled: exited, title: `Restart with ${session.resumeArgs?.join(' ')}`, onSelect: () => void restartConsole(session, { resume: true }) });
+  // A console whose agent has ended is exactly one you may want to give to another. NextCode stays
+  // NextCode and picks its model, of any account, in its chat (One NextCode).
+  if (!picksOwnAccount(agent))
+    items.push({ label: 'Agent and model…', icon: 'bot', disabled: session.agentState === undefined || !!switching, onSelect: () => setDialog({ t: 'switch' }) });
+  if (backTo && !picksOwnAccount(agent)) {
+    items.push({ label: `Back to ${backToAgent?.name ?? backTo.agent}…`, icon: 'history', disabled: !!switching, onSelect: () => setDialog({ t: 'switch', agent: backTo.agent }) });
+  }
+  // Phase 6: pause / resume, hand off, forward, group membership
+  if (agentConsole && isAgentSession(session)) {
+    items.push('sep', { type: 'heading', label: 'Orchestration' });
+    if (!chat)
+      items.push(
+        session.paused
+          ? { label: 'Resume', icon: 'play', onSelect: () => void resumeSessions([session]) }
+          : { label: 'Pause', icon: 'pause', disabled: exited || atShell, title: 'Stop the process until you resume it (state is kept)', onSelect: () => void pauseSessions([session]) },
+      );
+    items.push({ label: 'Hand off…', icon: 'handoff', disabled: exited || atShell, title: 'Continue this task in a new console of another agent', onSelect: () => ui.set({ handoff: session.id }) });
+    // ROADMAP #50: an idle agent's process ends to free memory and resumes when needed
+    if (session.machineId === 'local' && !chat) {
+      items.push(
+        session.asleep
+          ? { label: 'Wake now', icon: 'sun', title: 'Start it again with its conversation', onSelect: () => void wake(session) }
+          : {
+              label: 'Sleep now',
+              icon: 'moon',
+              disabled: session.agentState !== 'ready' || !!session.keepAwake || !!session.paused,
+              title: 'End its process to free memory; it resumes its conversation when you type into it or send it work',
+              onSelect: () => void sleep(session),
+            },
+        {
+          label: 'Keep awake',
+          icon: 'eye',
+          checked: !!session.keepAwake,
+          title: 'Never put this agent to sleep when it is idle',
+          onSelect: () =>
+            void api
+              .keepAwake(session.id, !session.keepAwake)
+              .then((s) => store.upsertSession(s))
+              .catch((err) => toast.error(`Could not change ${who(session)}: ${errorMessage(err)}`)),
+        },
+      );
+    }
+  }
+  items.push(...opts.forward);
+  const group = groupOf(ctl.nodes, nodeId);
+  if (group) {
+    items.push({
+      label: `Remove from ${readGroup(group).name}`,
+      icon: 'ungroup',
+      onSelect: () => ctl.apply(removeFromGroupOps(ctl.nodes, nodeId)),
+    });
+  }
+  if (opts.text && !chat) items.push('sep', opts.text);
+  items.push('sep', {
+    label: 'Restart console',
+    icon: 'restart',
+    title: chat ? 'Stop its CLI; the next message starts it again on the same conversation' : 'Kill the console and launch it again (scrollback stays)',
+    onSelect: () => void restartConsole(session, agentConsole ? resumeBody(session, agent) : {}),
+  });
+  if (!chat)
+    items.push({
+      label: 'Kill process',
+      icon: 'power',
+      disabled: exited,
+      onSelect: () =>
+        void api
+          .killSession(session.id)
+          .then((s) => store.upsertSession(s))
+          .catch((err) => toast.error(`Kill failed for ${who(session)}: ${errorMessage(err)}`)),
+    });
+  items.push('sep', { label: chat ? 'Close console…' : 'Close terminal…', icon: 'trash', danger: true, onSelect: () => setDialog({ t: 'close' }) });
+  return items;
+}
+
+export function NodeHeader({ nodeId, session, machine, socket, actions, textOverride, textScale, extra }: NodeHeaderProps) {
   const { ctl, ui } = useBoardEnv();
   const profile = useProfile(session.profileId || undefined);
   const settings = useSettings();
@@ -339,18 +478,12 @@ export function NodeHeader({ nodeId, session, machine, socket, actions, textOver
   const { agent, setDialog } = actions;
   const switching = useOrch((st) => Object.values(st.handoffs).find((h) => h.inPlace && h.sourceSessionId === session.id && !HANDOFF_OVER.includes(h.state)));
   const switchingTo = useAgent(switching?.agent ?? '');
-  const backTo = session.pastRuns?.find((r) => r.agent !== session.agent && r.agentSessionId);
-  const backToAgent = useAgent(backTo?.agent);
   const statePill = agentPill(session, socket);
   // While it changes hands the tile says so: the agent's own state is not the story.
   const pill: Pill = switching
     ? { ...statePill, state: 'working', label: 'Switching', dot: 'busy', tone: 'info', activity: switchStep(switching.state, switchingTo?.name ?? switching.agent) }
     : statePill;
-  const exited = session.status === 'exited';
   const isRemote = machine?.kind === 'ssh';
-  const agentConsole = isAgentConsole(session) && session.agentState !== undefined;
-  const yoloable = hasYolo(agent);
-  const atShell = session.agentState === 'shell';
 
   const startRename = (what: 'handle' | 'name') => {
     if (what === 'handle' && !session.handle) what = 'name';
@@ -404,116 +537,22 @@ export function NodeHeader({ nodeId, session, machine, socket, actions, textOver
   const setText = (v: number | null) => ctl.updateData(nodeId, { textScale: v });
   const dec = stepScale(textScale, -1);
   const inc = stepScale(textScale, 1);
-
-  const items: MenuEntry[] = [
-    { label: session.handle ? 'Rename handle' : 'Rename', icon: 'pencil', onSelect: () => startRename('handle') },
-  ];
-  if (session.handle) items.push({ label: 'Rename title', icon: 'type', onSelect: () => startRename('name') });
-  if (hasOutput(session) || session.reply) items.push({ label: 'See output', icon: 'fileText', onSelect: () => setDialog({ t: 'output' }) });
-  if (agentConsole) {
-    items.push('sep', { type: 'heading', label: agent?.name ?? 'Agent' });
-    items.push({ label: atShell ? 'Start agent' : 'Restart agent', icon: 'restart', disabled: exited, onSelect: actions.restartAgent });
-    if (canResumeExact(agent) || canContinue(agent))
-      items.push({
-        label: canResumeExact(agent) && session.agentSessionId ? 'Resume this conversation' : 'Continue last conversation',
-        icon: 'resume',
-        disabled: exited,
-        onSelect: actions.resume,
-      });
-    if (hasTranscript(agent) || canPickInCli(agent)) items.push({ label: 'Pick conversation…', icon: 'history', disabled: exited, onSelect: actions.pick });
-    if (yoloable)
-      items.push(
-        session.yolo
-          ? { label: 'Turn off Yolo…', icon: 'shield', disabled: exited, onSelect: () => setDialog({ t: 'yoloOff' }) }
-          : { label: 'Run with Yolo…', icon: 'bolt', disabled: exited, onSelect: () => setDialog({ t: 'yoloOn' }) },
-      );
-  }
-  if (!agentConsole && (session.resumeArgs?.length ?? 0) > 0)
-    items.push({ label: 'Restart and resume', icon: 'play', disabled: exited, title: `Restart with ${session.resumeArgs?.join(' ')}`, onSelect: () => void restartConsole(session, { resume: true }) });
-  // A console whose agent has ended is exactly one you may want to give to another.
-  items.push({ label: 'Agent and model…', icon: 'bot', disabled: session.agentState === undefined || !!switching, onSelect: () => setDialog({ t: 'switch' }) });
-  if (backTo) {
-    items.push({ label: `Back to ${backToAgent?.name ?? backTo.agent}…`, icon: 'history', disabled: !!switching, onSelect: () => setDialog({ t: 'switch', agent: backTo.agent }) });
-  }
-  // Phase 6: pause / resume, hand off, forward, group membership
-  if (agentConsole && isAgentSession(session)) {
-    items.push('sep', { type: 'heading', label: 'Orchestration' });
-    items.push(
-      session.paused
-        ? { label: 'Resume', icon: 'play', onSelect: () => void resumeSessions([session]) }
-        : { label: 'Pause', icon: 'pause', disabled: exited || atShell, title: 'Stop the process until you resume it (state is kept)', onSelect: () => void pauseSessions([session]) },
-      { label: 'Hand off…', icon: 'handoff', disabled: exited || atShell, title: 'Continue this task in a new console of another agent', onSelect: () => ui.set({ handoff: session.id }) },
-    );
-    // ROADMAP #50: an idle agent's process ends to free memory and resumes when needed
-    if (session.machineId === 'local') {
-      items.push(
-        session.asleep
-          ? { label: 'Wake now', icon: 'sun', title: 'Start it again with its conversation', onSelect: () => void wake(session) }
-          : {
-              label: 'Sleep now',
-              icon: 'moon',
-              disabled: session.agentState !== 'ready' || !!session.keepAwake || !!session.paused,
-              title: 'End its process to free memory; it resumes its conversation when you type into it or send it work',
-              onSelect: () => void sleep(session),
-            },
-        {
-          label: 'Keep awake',
-          icon: 'eye',
-          checked: !!session.keepAwake,
-          title: 'Never put this agent to sleep when it is idle',
-          onSelect: () =>
-            void api
-              .keepAwake(session.id, !session.keepAwake)
-              .then((s) => store.upsertSession(s))
-              .catch((err) => toast.error(`Could not change ${who(session)}: ${errorMessage(err)}`)),
-        },
-      );
-    }
-  }
-  items.push({ label: 'Forward results to…', icon: 'forward', title: 'Then click the console or group that should receive them', onSelect: () => ui.set({ connectFrom: nodeId }) });
-  const group = groupOf(ctl.nodes, nodeId);
-  if (group) {
-    items.push({
-      label: `Remove from ${readGroup(group).name}`,
-      icon: 'ungroup',
-      onSelect: () => {
-        const rest = readGroup(group).members.filter((m) => m !== nodeId);
-        ctl.apply([{ op: 'patch', id: group.id, set: { data: { members: rest } } }, ...frameOps(ctl.nodes, [group.id], undefined, new Map([[group.id, rest]]))]);
-      },
-    });
-  }
-  items.push('sep', {
-    type: 'stepper',
-    label: 'Text',
-    value: textOverride === null ? `${textScale}%` : `${textScale}%*`,
-    decLabel: 'Smaller text',
-    incLabel: 'Larger text',
-    resetLabel: 'Global',
-    onDec: dec ? () => setText(dec) : undefined,
-    onInc: inc ? () => setText(inc) : undefined,
-    onReset: textOverride !== null ? () => setText(null) : undefined,
+  const items = useConsoleMenu(nodeId, session, actions, {
+    startRename,
+    forward: [{ label: 'Forward results to…', icon: 'forward', title: 'Then click the console or group that should receive them', onSelect: () => ui.set({ connectFrom: nodeId }) }],
+    text: {
+      type: 'stepper',
+      label: 'Text',
+      value: textOverride === null ? `${textScale}%` : `${textScale}%*`,
+      decLabel: 'Smaller text',
+      incLabel: 'Larger text',
+      resetLabel: 'Global',
+      onDec: dec ? () => setText(dec) : undefined,
+      onInc: inc ? () => setText(inc) : undefined,
+      onReset: textOverride !== null ? () => setText(null) : undefined,
+    },
   });
-  items.push(
-    'sep',
-    {
-      label: 'Restart console',
-      icon: 'restart',
-      title: 'Kill the console and launch it again (scrollback stays)',
-      onSelect: () => void restartConsole(session, agentConsole ? resumeBody(session, agent) : {}),
-    },
-    {
-      label: 'Kill process',
-      icon: 'power',
-      disabled: exited,
-      onSelect: () =>
-        void api
-          .killSession(session.id)
-          .then((s) => store.upsertSession(s))
-          .catch((err) => toast.error(`Kill failed for ${who(session)}: ${errorMessage(err)}`)),
-    },
-    'sep',
-    { label: 'Close terminal…', icon: 'trash', danger: true, onSelect: () => setDialog({ t: 'close' }) },
-  );
+
 
   const mstatus = machine ? machineStatus(machine) : null;
   const showHandle = !!session.handle;
@@ -580,7 +619,7 @@ export function NodeHeader({ nodeId, session, machine, socket, actions, textOver
             </span>
           )}
           {modelSummary(session.model, session.effort) && (
-            <span className="node-model truncate" title={`Model and effort of this console. They stay when it restarts. Change them under Agent and model…`}>
+            <span className="node-model truncate" title={picksOwnAccount(agent) ? 'Model and effort of this chat. Change them in its model menu.' : `Model and effort of this console. They stay when it restarts. Change them under Agent and model…`}>
               {modelSummary(session.model, session.effort)}
             </span>
           )}
@@ -630,6 +669,7 @@ export function NodeHeader({ nodeId, session, machine, socket, actions, textOver
 
       <QueueBadge session={session} />
 
+      {extra}
       <AgentPillView pill={pill} />
 
       {isRemote && (

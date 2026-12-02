@@ -2,7 +2,8 @@
 //
 //   GET /api/setup/status → needsSetup → /setup
 //   else GET /api/auth/me  → 401 → /login, otherwise the app:
-//   /  (Home: projects) · /p/:projectId/w/:workspaceId (board) · /machines · /devices
+//   /  (Home: projects) · /p/:projectId/w/:workspaceId (board) · /p/:projectId/code (Code view) ·
+//   /machines · /devices. A link /p/:projectId with no view asks where to go (home/OpenChoice.tsx).
 
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError, errorMessage, isStatus, setUnauthorizedHandler } from './api';
@@ -12,10 +13,14 @@ import { AuthProvider } from './auth';
 import { Button } from './components/Button';
 import { Icon } from './components/Icon';
 import { Toaster } from './components/Toast';
+import { UpdateReminder } from './components/UpdateReminder';
+import { TabStatus } from './tab/TabStatus';
 import { guardHubStorage, pageTitle, setInstance } from './lib/instance';
-import { navigate, parseRoute, usePath } from './lib/router';
+import { setPageTitle } from './lib/title';
+import { isEntryLink, navigate, parseRoute, useEntryTaken, usePath } from './lib/router';
 import type { Me } from './lib/types';
 import { DevicesPage } from './pages/Devices';
+import { EntryChoice, OpenChoiceHost } from './home/OpenChoice';
 import { HomePage } from './pages/Home';
 import { LoginPage } from './pages/Login';
 import { MachinesPage } from './pages/Machines';
@@ -24,6 +29,7 @@ import { store } from './store';
 import { loadMemoryPage, memoryPageIfLoaded, prefetchGalaxy, preloadMemoryWhenIdle } from './memory/preload';
 import { installMock, mockRequested } from './orch/api';
 import { orchStore } from './orch/store';
+import { chatsStore } from './chats/store';
 import { studioStore } from './studio/store';
 import { guiStore } from './gui/store';
 import { resetVaultStore } from './vault/store';
@@ -39,11 +45,14 @@ type Boot =
 
 // The board (React Flow + xterm + tiles) is the heaviest part of the app: load it on demand.
 const BoardPage = lazy(() => import('./pages/Board').then((m) => ({ default: m.BoardPage })));
+// The Code view: the project's editor full screen, on a board's context with no canvas drawn.
+const CodeViewPage = lazy(() => import('./studio/code/CodeViewPage'));
 const MemoryPageLazy = lazy(() => loadMemoryPage().then((m) => ({ default: m.MemoryPage })));
 const SettingsPage = lazy(() => import('./pages/Settings').then((m) => ({ default: m.SettingsPage })));
 const PrintPage = lazy(() => import('./studio/print/PrintPage'));
 const CredentialRequests = lazy(() => import('./vault/Requests').then((m) => ({ default: m.CredentialRequests })));
 const PasskeyRequests = lazy(() => import('./vault/PasskeyRequests').then((m) => ({ default: m.PasskeyRequests })));
+const DbRequests = lazy(() => import('./db/Requests').then((m) => ({ default: m.DbRequests })));
 
 const isAppPath = (p: string) => parseRoute(p).page !== 'unknown';
 
@@ -65,6 +74,8 @@ function PageLoading() {
 
 export function App() {
   const path = usePath();
+  // a link with no view, once answered, is the board page's (home/OpenChoice.tsx EntryChoice)
+  const entryTaken = useEntryTaken();
   const [boot, setBoot] = useState<Boot>({ kind: 'loading' });
   // Page the user asked for before being sent to /login; restored after login.
   const returnTo = useRef(
@@ -75,7 +86,7 @@ export function App() {
     try {
       const st = await api.setupStatus();
       setInstance(st.instance, st.defaultInstance, st.hubName);
-      document.title = pageTitle();
+      setPageTitle(pageTitle());
       // this origin was another hub's before (a removed instance's port): its storage goes
       if (await guardHubStorage(st.hubId)) {
         window.location.reload();
@@ -133,6 +144,7 @@ export function App() {
     // dev flag (localStorage nb.orchMock / ?orchmock=1): Phase 6 endpoints served in-browser
     if (mockRequested()) void installMock();
     orchStore.install();
+    chatsStore.install();
     studioStore.install();
     guiStore.install();
     store.connect();
@@ -152,6 +164,7 @@ export function App() {
       stopTts();
       store.reset();
       orchStore.reset();
+      chatsStore.reset();
       studioStore.reset();
       guiStore.reset();
       resetVaultStore();
@@ -217,6 +230,8 @@ export function App() {
         const route = parseRoute(path);
         return (
           <AuthProvider me={boot.me} onLogout={logout}>
+            {route.page !== 'print' && <UpdateReminder />}
+            {route.page !== 'print' && <TabStatus projectId={'projectId' in route ? route.projectId : undefined} />}
             {route.page === 'print' ? (
               <Suspense fallback={<PageLoading />}>
                 <PrintPage kind={route.kind} docId={route.docId} versionId={route.versionId} />
@@ -235,15 +250,25 @@ export function App() {
               </Suspense>
             ) : route.page === 'board' ? (
               <Suspense fallback={<PageLoading />}>
-                <BoardPage projectId={route.projectId} workspaceId={route.workspaceId} />
+                {!route.workspaceId && !entryTaken && isEntryLink(route.projectId) ? (
+                  <EntryChoice projectId={route.projectId} />
+                ) : (
+                  <BoardPage projectId={route.projectId} workspaceId={route.workspaceId} />
+                )}
+              </Suspense>
+            ) : route.page === 'code' ? (
+              <Suspense fallback={<PageLoading />}>
+                <CodeViewPage projectId={route.projectId} />
               </Suspense>
             ) : (
               <HomePage />
             )}
+            {route.page !== 'print' && <OpenChoiceHost />}
             {route.page !== 'print' && (
               <Suspense fallback={null}>
                 <CredentialRequests />
                 <PasskeyRequests />
+                <DbRequests />
               </Suspense>
             )}
           </AuthProvider>
